@@ -15,7 +15,7 @@ import {
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import GlassWindows, { type Artboard } from "./GlassWindows";
-import { HoverFigTreeProvider, type HoverOverlayId } from "../spline/HoverFigTreeContext";
+import { HoverFigTreeProvider, useHoverFigTree, type HoverOverlayId } from "../spline/HoverFigTreeContext";
 import {
   HoverPlaygroundClickCatcher,
   HoverPlaygroundLinks,
@@ -24,7 +24,9 @@ import {
 import { PlaygroundVideoOverlay } from "../spline/PlaygroundVideoOverlay";
 import { HoverAboutClickCatcher, HoverAboutLinks, HoverAboutVisual } from "../spline/HoverAbout";
 import { isAnther, isPetal, isStemPart, MODEL_URL, prepareLily } from "./lily";
-import { FIGMA_ANTHERS, FIGMA_PETALS, NAV_WINDOWS } from "./navWindows";
+import { HoverFigTreeCard } from "./HoverFigTreeCard";
+import { HoverRadioCard } from "./HoverRadioCard";
+import { FIG_TREE_SHIFT, FIGMA_ANTHERS, FIGMA_PETALS, NAV_WINDOWS, RADIO_SHIFT } from "./navWindows";
 
 // The homepage lily in plain three.js (it replaced the Spline scene in
 // components/spline/FlowerScene.tsx, which is kept but no longer used).
@@ -319,6 +321,11 @@ function Lily({ onArtboard }: { onArtboard: (a: Artboard) => void }) {
 
 /** How long the flower and its windows take to fade in once `revealed`. */
 const REVEAL_FADE = "opacity 900ms ease";
+/** The flower's slide right (and back) as the fig tree screen opens (and closes). */
+/** How far (Figma px) the flower slides aside for each screen that shows a case-study card beside it. */
+const CARD_SHIFTS: Partial<Record<HoverOverlayId, number>> = { "fig-tree": FIG_TREE_SHIFT, radio: RADIO_SHIFT };
+
+const SHIFT_SLIDE = "transform 1100ms cubic-bezier(0.65, 0, 0.35, 1)";
 /** With reduced motion they appear at once (beats the inline transition). */
 const NO_FADE_IF_REDUCED = "motion-reduce:transition-none!";
 
@@ -331,10 +338,8 @@ const NO_FADE_IF_REDUCED = "motion-reduce:transition-none!";
  * rendering underneath) — the homepage holds them back for its intro.
  */
 export default function FlowerThree({
-  background,
-  onReady,
-  revealed = true,
   restingOverlay = null,
+  ...props
 }: {
   background?: ReactNode;
   onReady?: () => void;
@@ -342,12 +347,38 @@ export default function FlowerThree({
   /** The hover screen showing while no other is (see HoverFigTreeProvider). */
   restingOverlay?: HoverOverlayId | null;
 }) {
+  return (
+    <HoverFigTreeProvider resting={restingOverlay}>
+      <FlowerStage {...props} />
+    </HoverFigTreeProvider>
+  );
+}
+
+function FlowerStage({
+  background,
+  onReady,
+  revealed = true,
+}: {
+  background?: ReactNode;
+  onReady?: () => void;
+  revealed?: boolean;
+}) {
+  const { active } = useHoverFigTree();
   const container = useRef<HTMLDivElement | null>(null);
   const [artboard, setArtboard] = useState<Artboard | null>(null);
   const onArtboard = useCallback((a: Artboard) => setArtboard(a), []);
   const stemCanvas = useRef<HTMLCanvasElement | null>(null);
   const [stemClip, setStemClip] = useState<string | null>(null);
-  const reveal = { opacity: revealed ? 1 : 0, transition: REVEAL_FADE };
+  // While a case-study card is up, the flower, its glass and the stem layer all slide aside
+  // together (right for the fig tree, left for radio). Moving the three layers by the same screen offset keeps the glass lined up with
+  // the canvas it refracts (the glass measures both on screen every frame).
+  const cardShift = active ? CARD_SHIFTS[active] : undefined;
+  const shift = cardShift !== undefined && artboard ? cardShift * artboard.sx : 0;
+  const reveal = {
+    opacity: revealed ? 1 : 0,
+    transform: `translateX(${shift}px)`,
+    transition: `${REVEAL_FADE}, ${SHIFT_SLIDE}`,
+  };
 
   const ready = artboard !== null;
   useEffect(() => {
@@ -362,7 +393,8 @@ export default function FlowerThree({
     const raf = requestAnimationFrame(() => {
       const el = box.querySelector(`[data-node="${node}"]`);
       if (!el) return;
-      const c = box.getBoundingClientRect();
+      // Relative to the stem canvas itself, which slides with the windows (see `shift`).
+      const c = stemCanvas.current?.getBoundingClientRect() ?? box.getBoundingClientRect();
       const r = el.getBoundingClientRect();
       setStemClip(`inset(${r.top - c.top}px ${c.right - r.right}px ${c.bottom - r.bottom}px ${r.left - c.left}px)`);
     });
@@ -370,9 +402,15 @@ export default function FlowerThree({
   }, [artboard]);
 
   return (
-    <HoverFigTreeProvider resting={restingOverlay}>
+    <>
       <div ref={container} className="relative h-full w-full overflow-hidden">
-        {background}
+        {/* The case-study card screens have no "hannah shin" behind them: the name fades out while one is up. */}
+        <div
+          className={`pointer-events-none absolute inset-0 transition-opacity duration-300 ${NO_FADE_IF_REDUCED}`}
+          style={{ opacity: cardShift !== undefined ? 0 : 1 }}
+        >
+          {background}
+        </div>
         {/* The PLAYGROUND and ABOUT windows' full-screen hover screens, stacked as on the old
           homepage: visuals behind the flower, click-catchers (z-5, click closes) above it, glass
           windows (z-10) above that. */}
@@ -422,8 +460,10 @@ export default function FlowerThree({
           className={`pointer-events-none absolute inset-0 z-[11] h-full w-full ${NO_FADE_IF_REDUCED}`}
           style={{ ...reveal, clipPath: stemClip ?? "inset(100%)" }}
         />
+        <HoverFigTreeCard />
+        <HoverRadioCard />
         <PlaygroundVideoOverlay />
       </div>
-    </HoverFigTreeProvider>
+    </>
   );
 }

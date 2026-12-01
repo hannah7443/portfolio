@@ -75,6 +75,12 @@ const pulledCentre = (w: NavWindow) => ({
 const frostRatio = (w: NavWindow) =>
   Math.min(1, (FROST_MATCH * (w.frost ?? DEFAULT_FROST)) / Math.min(w.w, w.h));
 
+const glassTargets = (windows: NavWindow[], elements: (HTMLElement | null)[]) =>
+  windows.flatMap((w, i) => {
+    const element = elements[i];
+    return element ? [{ element, frost: frostRatio(w), shape: "rect" as const, radius: 0 }] : [];
+  });
+
 const CHIP_CORNER: Record<LabelCorner, string> = {
   "top-left": "left-0 top-0",
   "top-right": "right-0 top-0",
@@ -82,23 +88,38 @@ const CHIP_CORNER: Record<LabelCorner, string> = {
   "bottom-right": "bottom-0 right-0",
 };
 
+/** A window as it stands now: with its `active` changes while its own hover screen is showing. */
+const current = (w: NavWindow, active: string | null): NavWindow =>
+  w.active && (w.activeOn ?? w.overlay) === active ? { ...w, ...w.active } : w;
+
 export default function GlassWindows({ artboard }: { artboard: Artboard }) {
   const boardRef = useRef<HTMLDivElement | null>(null);
   const windowRefs = useRef<(HTMLElement | null)[]>([]);
+  const glassRef = useRef<LiquidGlass | null>(null);
+  const { active } = useHoverFigTree();
+  const windows = NAV_WINDOWS.map((w) => current(w, active));
 
   // Construct on the client after mount; destroy on unmount (safe under StrictMode's double mount).
   useEffect(() => {
     const board = boardRef.current;
     if (!board) return;
-    const targets = NAV_WINDOWS.flatMap((w, i) => {
-      const element = windowRefs.current[i];
-      return element
-        ? [{ element, frost: frostRatio(w), shape: "rect" as const, radius: 0 }]
-        : [];
-    });
-    const glass = new LiquidGlass(board, { targets, ...GLASS });
-    return () => glass.destroy();
+    const glass = new LiquidGlass(board, { targets: glassTargets(NAV_WINDOWS, windowRefs.current), ...GLASS });
+    glassRef.current = glass;
+    return () => {
+      glass.destroy();
+      glassRef.current = null;
+    };
   }, []);
+
+  // A window's frost can change with the hover screen (FIG TREE's Frame 16 state).
+  const frosts = windows.map(frostRatio).join();
+  useEffect(() => {
+    glassRef.current?.update({
+      targets: glassTargets(NAV_WINDOWS.map((w) => current(w, active)), windowRefs.current),
+    });
+    // `frosts` stands in for the windows' current frost; `active` is what changes it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [frosts]);
 
   const { width: FW, height: FH } = FIGMA_FRAME;
 
@@ -116,7 +137,7 @@ export default function GlassWindows({ artboard }: { artboard: Artboard }) {
         ["--s" as string]: artboard.sx,
       }}
     >
-      {NAV_WINDOWS.map((w, i) => {
+      {windows.map((w, i) => {
         const c = pulledCentre(w);
         const k = artboard.sx * (w.depth ?? 1); // size scale: Figma px → page px, times the window's depth
         return (
@@ -140,6 +161,10 @@ export default function GlassWindows({ artboard }: { artboard: Artboard }) {
   );
 }
 
+/** How a window with an `active` state moves and resizes between its two looks. */
+const STATE_EASE =
+  "left 500ms cubic-bezier(0.65, 0, 0.35, 1), top 500ms cubic-bezier(0.65, 0, 0.35, 1), width 500ms cubic-bezier(0.65, 0, 0.35, 1), height 500ms cubic-bezier(0.65, 0, 0.35, 1), background-color 300ms ease";
+
 // No stroke: Hannah asked for the Figma's 2px grey border to be dropped, so the glass edge stands alone.
 const WINDOW = "glass-window absolute block rounded-none";
 const FOCUS =
@@ -157,6 +182,25 @@ function GlassWindow({
   const { activate } = useHoverFigTree();
   const router = useRouter();
 
+  // Decorative, but part of a labeled window: hovering it opens that window's screen, and a click
+  // does what that window's click does. Still hidden from assistive tech and not focusable (the
+  // labeled window is the one to tab to).
+  const owner = w.partOf ? NAV_WINDOWS.find((o) => o.node === w.partOf) : undefined;
+  if (!w.label && owner?.overlay) {
+    const overlay = owner.overlay;
+    return (
+      <div
+        ref={elementRef}
+        data-node={w.node}
+        aria-hidden
+        className={`${WINDOW} pointer-events-auto cursor-pointer`}
+        style={w.active ? { ...style, transition: STATE_EASE } : style}
+        onMouseEnter={() => activate(overlay)}
+        onClick={() => (owner.href ? router.push(owner.href) : activate(overlay))}
+      />
+    );
+  }
+
   // Decorative: hidden from assistive tech, not focusable, and click-through so it never
   // blocks the labeled window it overlaps.
   if (!w.label)
@@ -166,11 +210,26 @@ function GlassWindow({
         data-node={w.node}
         aria-hidden
         className={`${WINDOW} pointer-events-none`}
-        style={style}
+        style={w.active ? { ...style, transition: STATE_EASE } : style}
       />
     );
 
-  const chip = <Chip label={w.label} corner={w.labelAt ?? "top-left"} />;
+  const chip = w.description ? (
+    <>
+      {/* The pane is drawn at its depth's size but the text isn't, so keep the text inside the drawn pane. */}
+      <Description text={w.description} width={Math.min(w.descriptionWidth ?? Infinity, w.w * (w.depth ?? 1) - 16)} />
+      <Chip label={w.label} corner={w.labelAt ?? "top-left"} dark />
+    </>
+  ) : (
+    <Chip label={w.label} corner={w.labelAt ?? "top-left"} />
+  );
+  // Frame 16's light fill, over the frosted glass (the glass canvas sits behind the window's content).
+  // A window with an `active` state eases between its two looks.
+  const paneStyle: CSSProperties = {
+    ...style,
+    background: w.description ? "rgba(255, 255, 255, 0.7)" : "transparent",
+    transition: w.active || w.description ? STATE_EASE : undefined,
+  };
   if (w.overlay) {
     const overlay = w.overlay;
     // Opens one of the full-screen hover screens: on hover like the old homepage markers, and on
@@ -181,8 +240,8 @@ function GlassWindow({
         ref={elementRef}
         data-node={w.node}
         type="button"
-        className={`${WINDOW} ${FOCUS} pointer-events-auto cursor-pointer bg-transparent p-0`}
-        style={style}
+        className={`${WINDOW} ${FOCUS} pointer-events-auto cursor-pointer bg-transparent p-0 text-left`}
+        style={paneStyle}
         aria-label={`${w.label} — show ${w.label.toLowerCase()} screen`}
         onMouseEnter={() => activate(overlay)}
         onFocus={() => activate(overlay)}
@@ -198,24 +257,44 @@ function GlassWindow({
       data-node={w.node}
       href={w.href ?? "/"}
       className={`${WINDOW} ${FOCUS} pointer-events-auto`}
-      style={style}
+      style={paneStyle}
     >
       {chip}
     </Link>
   );
 }
 
-function Chip({ label, corner }: { label: ReactNode; corner: LabelCorner }) {
+/** Figma Frame 16's text: Geist Medium 14px, 1.1 line height, 8px in from the top-left, 134px wide. */
+function Description({ text, width }: { text: string; width: number }) {
   return (
     <span
-      className={`absolute ${CHIP_CORNER[corner]} whitespace-nowrap bg-white text-center uppercase text-[#6d6d6d]`}
+      className="absolute block whitespace-pre-line font-medium text-black"
+      style={{
+        left: "calc(8px * var(--s))",
+        top: "calc(8px * var(--s))",
+        width: `calc(${width}px * var(--s))`,
+        fontFamily: 'var(--font-geist-sans), "Geist", sans-serif',
+        fontSize: "calc(14px * var(--s))",
+        lineHeight: 1.1,
+      }}
+    >
+      {text}
+    </span>
+  );
+}
+
+/** `dark`: Frame 16's chip, white type on black (the Figma uses Favorit Mono Regular there). */
+function Chip({ label, corner, dark = false }: { label: ReactNode; corner: LabelCorner; dark?: boolean }) {
+  return (
+    <span
+      className={`absolute ${CHIP_CORNER[corner]} whitespace-nowrap text-center uppercase ${dark ? "bg-black text-white" : "bg-white text-[#6d6d6d]"}`}
       style={{
         // Figma: ABC Favorit Mono Medium 16px, tracking -0.64px, 4px side padding. Favorit is
         // only present locally (a trial font that can't be deployed — see globals.css), so
         // the live site falls back to IBM Plex Mono.
         fontFamily:
           '"ABC Favorit Mono", var(--font-ibm-plex-mono), "IBM Plex Mono", ui-monospace, monospace',
-        fontWeight: 500,
+        fontWeight: dark ? 400 : 500,
         fontSize: "calc(16px * var(--s))",
         letterSpacing: "-0.04em",
         lineHeight: "normal",

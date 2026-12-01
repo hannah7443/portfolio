@@ -151,3 +151,49 @@ html:has([data-page="contact"]),
 html:has([data-page="contact"]) body {
   background: #000;
 }
+
+/* The work hover cards (app/components/lily/HoverCard.tsx), after Figma's "card animation"
+   (1180:18472): each starts small and turned on Y (--card-turn: ~48°, negative for the mirrored
+   right-hand card), grows to full size still turned, then swings round to face the front. */
+@keyframes hover-card-in {
+  0% {
+    opacity: 0;
+    transform: scale(0.25) rotateX(3.557deg) rotateY(var(--card-turn));
+  }
+  15% {
+    opacity: 1;
+  }
+  55% {
+    opacity: 1;
+    transform: scale(1) rotateX(3.557deg) rotateY(var(--card-turn));
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+.hover-card-in {
+  animation: hover-card-in 1.6s cubic-bezier(0.65, 0, 0.35, 1) both;
+}
+
+/* The radio card's sound waves (HoverRadioCard): each bar swells and shrinks about its middle,
+   the timing offset bar to bar so a wave runs along them. */
+@keyframes radio-wave {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1.15);
+  }
+}
+.radio-wave {
+  animation: radio-wave var(--wave-duration, 1.1s) ease-in-out var(--wave-delay, 0s) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hover-card-in,
+  .radio-wave {
+    animation: none;
+  }
+}
