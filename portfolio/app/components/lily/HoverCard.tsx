@@ -50,6 +50,77 @@ export type Tether = {
   frame?: { x: number; y: number; w: number; h: number };
 };
 
+/**
+ * The tether's lines (an SVG filling `host`) and its corner markers (to put inside the card, whose
+ * transforms they ride, so their on-screen spots are the corners as drawn). While `on`, the lines
+ * are redrawn every frame from the markers to the window's corner (found by `data-node` beside
+ * `host`), so they stretch with the card's entrance and follow the window as it moves. `replay`
+ * restarts the drawing when the card remounts.
+ */
+export function useTether(
+  tether: Tether | undefined,
+  on: boolean,
+  host: React.RefObject<HTMLElement | null>,
+  replay?: unknown,
+) {
+  const markers = useRef<(HTMLSpanElement | null)[]>([]);
+  const lineEls = useRef<(SVGLineElement | null)[]>([]);
+  useEffect(() => {
+    if (!on || !tether) return;
+    let raf = 0;
+    const draw = () => {
+      raf = requestAnimationFrame(draw);
+      const box = host.current;
+      const pane = box?.parentElement?.querySelector(`[data-node="${tether.node}"]`);
+      if (!box || !pane) return;
+      const origin = box.getBoundingClientRect();
+      const r = pane.getBoundingClientRect();
+      const x2 = (tether.to.endsWith("right") ? r.right : r.left) - origin.left;
+      const y2 = (tether.to.startsWith("bottom") ? r.bottom : r.top) - origin.top;
+      tether.from.forEach((_, i) => {
+        const m = markers.current[i]?.getBoundingClientRect();
+        const line = lineEls.current[i];
+        if (!m || !line) return;
+        line.setAttribute("x1", String(m.left - origin.left));
+        line.setAttribute("y1", String(m.top - origin.top));
+        line.setAttribute("x2", String(x2));
+        line.setAttribute("y2", String(y2));
+        line.style.visibility = "visible";
+      });
+    };
+    raf = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(raf);
+  }, [on, replay, tether, host]);
+
+  const lines = tether && (
+    <svg className="pointer-events-none absolute inset-0 h-full w-full overflow-visible" aria-hidden>
+      {tether.from.map((corner, i) => (
+        <line
+          key={corner}
+          ref={(el) => {
+            lineEls.current[i] = el;
+          }}
+          stroke="white"
+          strokeWidth={1}
+          style={{ visibility: "hidden" }}
+        />
+      ))}
+    </svg>
+  );
+  const corners = tether?.from.map((corner, i) => (
+    <span
+      key={corner}
+      ref={(el) => {
+        markers.current[i] = el;
+      }}
+      aria-hidden
+      className="pointer-events-none absolute h-0 w-0"
+      style={cornerAt(corner, tether.frame)}
+    />
+  ));
+  return { lines, corners };
+}
+
 /** Page px per Figma px of the card a component sits in: for faces that draw their own pixels (ShaderCanvas). */
 const CardScale = createContext(1);
 export const useCardScale = () => useContext(CardScale);
@@ -120,36 +191,7 @@ export function HoverCard({
     else setHover(false);
   }
 
-  // The tether lines: zero-size markers ride the card's corners through its 3D entrance, so
-  // their on-screen spots are the corners as drawn.
-  const markers = useRef<(HTMLSpanElement | null)[]>([]);
-  const lines = useRef<(SVGLineElement | null)[]>([]);
-  useEffect(() => {
-    if (!isActive || !tether) return;
-    let raf = 0;
-    const draw = () => {
-      raf = requestAnimationFrame(draw);
-      const host = box.current;
-      const pane = host?.parentElement?.querySelector(`[data-node="${tether.node}"]`);
-      if (!host || !pane) return;
-      const origin = host.getBoundingClientRect();
-      const r = pane.getBoundingClientRect();
-      const x2 = (tether.to.endsWith("right") ? r.right : r.left) - origin.left;
-      const y2 = (tether.to.startsWith("bottom") ? r.bottom : r.top) - origin.top;
-      tether.from.forEach((_, i) => {
-        const m = markers.current[i]?.getBoundingClientRect();
-        const line = lines.current[i];
-        if (!m || !line) return;
-        line.setAttribute("x1", String(m.left - origin.left));
-        line.setAttribute("y1", String(m.top - origin.top));
-        line.setAttribute("x2", String(x2));
-        line.setAttribute("y2", String(y2));
-        line.style.visibility = "visible";
-      });
-    };
-    raf = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(raf);
-  }, [isActive, runs, tether]);
+  const { lines, corners } = useTether(tether, isActive && runs > 0, box, runs);
 
   const moveCursor = (e: React.PointerEvent) => {
     const c = cursor.current;
@@ -165,21 +207,7 @@ export function HoverCard({
       aria-hidden={!isActive}
       data-name={`hover-${overlay}`}
     >
-      {tether && runs > 0 && (
-        <svg className="pointer-events-none absolute inset-0 h-full w-full overflow-visible" aria-hidden>
-          {tether.from.map((corner, i) => (
-            <line
-              key={corner}
-              ref={(el) => {
-                lines.current[i] = el;
-              }}
-              stroke="white"
-              strokeWidth={1}
-              style={{ visibility: "hidden" }}
-            />
-          ))}
-        </svg>
-      )}
+      {runs > 0 && lines}
       {runs > 0 && place && (
         <div
           className="absolute"
@@ -216,17 +244,7 @@ export function HoverCard({
             onPointerLeave={() => setHover(false)}
           >
             <CardScale.Provider value={place.k}>{children}</CardScale.Provider>
-            {tether?.from.map((corner, i) => (
-              <span
-                key={corner}
-                ref={(el) => {
-                  markers.current[i] = el;
-                }}
-                aria-hidden
-                className="pointer-events-none absolute h-0 w-0"
-                style={cornerAt(corner, tether.frame)}
-              />
-            ))}
+            {corners}
           </a>
         </div>
       )}

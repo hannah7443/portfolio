@@ -4,9 +4,10 @@ import { LiquidGlass } from "apple-liquid-glass-webgl";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, type CSSProperties, type ReactNode } from "react";
-import { useHoverFigTree } from "../spline/HoverFigTreeContext";
+import { useHoverFigTree, type HoverOverlayId } from "../spline/HoverFigTreeContext";
 import {
   DEFAULT_FROST,
+  FLOWER_LEAN,
   FIGMA_ANTHERS,
   FIGMA_FRAME,
   FIGMA_PETALS,
@@ -68,17 +69,22 @@ const FLOWER_CENTRE = {
   x: (FIGMA_PETALS.left + FIGMA_PETALS.right) / 2,
   y: (FIGMA_ANTHERS.y + FIGMA_PETALS.bottom) / 2,
 };
-const pulledCentre = (w: NavWindow) => ({
-  x: w.x + w.w / 2 + (FLOWER_CENTRE.x - (w.x + w.w / 2)) * PULL_IN + (w.nudge?.x ?? 0),
-  y: w.y + w.h / 2 + (FLOWER_CENTRE.y - (w.y + w.h / 2)) * PULL_IN + (w.nudge?.y ?? 0),
-});
+const pulledCentre = (w: NavWindow) => {
+  const x = w.x + w.w / 2;
+  const y = w.y + w.h / 2;
+  if (w.exact) return { x, y };
+  return {
+    x: x + (FLOWER_CENTRE.x - x) * PULL_IN + (w.nudge?.x ?? 0),
+    y: y + (FLOWER_CENTRE.y - y) * PULL_IN + (w.nudge?.y ?? 0),
+  };
+};
 const frostRatio = (w: NavWindow) =>
   Math.min(1, (FROST_MATCH * (w.frost ?? DEFAULT_FROST)) / Math.min(w.w, w.h));
 
 const glassTargets = (windows: NavWindow[], elements: (HTMLElement | null)[]) =>
   windows.flatMap((w, i) => {
     const element = elements[i];
-    return element ? [{ element, frost: frostRatio(w), shape: "rect" as const, radius: 0 }] : [];
+    return element && !w.hidden ? [{ element, frost: frostRatio(w), shape: "rect" as const, radius: 0 }] : [];
   });
 
 const CHIP_CORNER: Record<LabelCorner, string> = {
@@ -88,9 +94,15 @@ const CHIP_CORNER: Record<LabelCorner, string> = {
   "bottom-right": "bottom-0 right-0",
 };
 
-/** A window as it stands now: with its `active` changes while its own hover screen is showing. */
-const current = (w: NavWindow, active: string | null): NavWindow =>
-  w.active && (w.activeOn ?? w.overlay) === active ? { ...w, ...w.active } : w;
+/**
+ * A window as it stands now: with its `active` changes while its own hover screen is showing, or
+ * its `screens` changes for another screen.
+ */
+const current = (w: NavWindow, active: HoverOverlayId | null): NavWindow => {
+  if (w.active && (w.activeOn ?? w.overlay) === active) return { ...w, ...w.active };
+  const changes = active ? w.screens?.[active] : undefined;
+  return changes ? { ...w, ...changes } : w;
+};
 
 export default function GlassWindows({ artboard }: { artboard: Artboard }) {
   const boardRef = useRef<HTMLDivElement | null>(null);
@@ -111,13 +123,14 @@ export default function GlassWindows({ artboard }: { artboard: Artboard }) {
     };
   }, []);
 
-  // A window's frost can change with the hover screen (FIG TREE's Frame 16 state).
-  const frosts = windows.map(frostRatio).join();
+  // A window's frost can change with the hover screen (FIG TREE's Frame 16 state), and the about
+  // screen hides some windows, which then draw no glass.
+  const frosts = windows.map((w) => (w.hidden ? "-" : frostRatio(w))).join();
   useEffect(() => {
     glassRef.current?.update({
       targets: glassTargets(NAV_WINDOWS.map((w) => current(w, active)), windowRefs.current),
     });
-    // `frosts` stands in for the windows' current frost; `active` is what changes it.
+    // `frosts` stands in for the windows' current frost and visibility; `active` is what changes them.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [frosts]);
 
@@ -140,16 +153,20 @@ export default function GlassWindows({ artboard }: { artboard: Artboard }) {
       {windows.map((w, i) => {
         const c = pulledCentre(w);
         const k = artboard.sx * (w.depth ?? 1); // size scale: Figma px → page px, times the window's depth
+        const height = w.h * k;
+        // A tilted window's box (and so its glass) shrinks to the tipped pane's height, bottom edge kept.
+        const drawn = tiltedHeight(height, w.tilt);
         return (
           <GlassWindow
             key={w.node}
             window={w}
+            fullHeight={height}
             style={{
               // Centre mapped with (sx, sy); size with sx and the window's depth, around that centre.
               left: c.x * artboard.sx - (w.w * k) / 2,
-              top: c.y * artboard.sy - (w.h * k) / 2,
+              top: c.y * artboard.sy - height / 2 + (height - drawn),
               width: w.w * k,
-              height: w.h * k,
+              height: drawn,
             }}
             elementRef={(el) => {
               windowRefs.current[i] = el;
@@ -163,7 +180,26 @@ export default function GlassWindows({ artboard }: { artboard: Artboard }) {
 
 /** How a window with an `active` state moves and resizes between its two looks. */
 const STATE_EASE =
-  "left 500ms cubic-bezier(0.65, 0, 0.35, 1), top 500ms cubic-bezier(0.65, 0, 0.35, 1), width 500ms cubic-bezier(0.65, 0, 0.35, 1), height 500ms cubic-bezier(0.65, 0, 0.35, 1), background-color 300ms ease";
+  "left 500ms cubic-bezier(0.65, 0, 0.35, 1), top 500ms cubic-bezier(0.65, 0, 0.35, 1), width 500ms cubic-bezier(0.65, 0, 0.35, 1), height 500ms cubic-bezier(0.65, 0, 0.35, 1), transform 900ms cubic-bezier(0.65, 0, 0.35, 1), background-color 300ms ease";
+/** Each tilted window's own perspective, in page px. */
+const TILT_PERSPECTIVE = 900;
+const EASE_TILT = "transform 500ms cubic-bezier(0.65, 0, 0.35, 1), height 500ms cubic-bezier(0.65, 0, 0.35, 1)";
+
+/** On-screen height of a pane `height` tall tipped back `tilt`° about its bottom edge, under TILT_PERSPECTIVE. */
+const tiltedHeight = (height: number, tilt = 0) => {
+  const a = (tilt * Math.PI) / 180;
+  return (height * Math.cos(a) * TILT_PERSPECTIVE) / (TILT_PERSPECTIVE + height * Math.sin(a));
+};
+
+/**
+ * A window's style with its easing between looks, if it has more than one; a hidden window keeps
+ * its place but isn't drawn or hoverable.
+ */
+const eased = (w: NavWindow, style: CSSProperties): CSSProperties => ({
+  ...style,
+  transition: w.active || w.screens || w.description ? STATE_EASE : undefined,
+  ...(w.hidden ? { visibility: "hidden", pointerEvents: "none" } : null),
+});
 
 // No stroke: Hannah asked for the Figma's 2px grey border to be dropped, so the glass edge stands alone.
 const WINDOW = "glass-window absolute block rounded-none";
@@ -173,10 +209,13 @@ const FOCUS =
 function GlassWindow({
   window: w,
   style,
+  fullHeight,
   elementRef,
 }: {
   window: NavWindow;
   style: CSSProperties;
+  /** The pane's own height, before `tilt` foreshortens its box (`style.height`). */
+  fullHeight: number;
   elementRef: (el: HTMLElement | null) => void;
 }) {
   const { activate } = useHoverFigTree();
@@ -194,7 +233,7 @@ function GlassWindow({
         data-node={w.node}
         aria-hidden
         className={`${WINDOW} pointer-events-auto cursor-pointer`}
-        style={w.active ? { ...style, transition: STATE_EASE } : style}
+        style={eased(w, style)}
         onMouseEnter={() => activate(overlay)}
         onClick={() => (owner.href ? router.push(owner.href) : activate(overlay))}
       />
@@ -210,26 +249,65 @@ function GlassWindow({
         data-node={w.node}
         aria-hidden
         className={`${WINDOW} pointer-events-none`}
-        style={w.active ? { ...style, transition: STATE_EASE } : style}
+        style={eased(w, style)}
       />
     );
 
   const chip = w.description ? (
     <>
       {/* The pane is drawn at its depth's size but the text isn't, so keep the text inside the drawn pane. */}
-      <Description text={w.description} width={Math.min(w.descriptionWidth ?? Infinity, w.w * (w.depth ?? 1) - 16)} />
+      <Description
+        text={w.description}
+        at={w.descriptionAt ?? { x: 8, y: 8 }}
+        width={Math.min(w.descriptionWidth ?? Infinity, w.w * (w.depth ?? 1) - 2 * (w.descriptionAt?.x ?? 8))}
+      />
       <Chip label={w.label} corner={w.labelAt ?? "top-left"} dark />
     </>
   ) : (
     <Chip label={w.label} corner={w.labelAt ?? "top-left"} />
   );
-  // Frame 16's light fill, over the frosted glass (the glass canvas sits behind the window's content).
+  // The pane's face: Frame 16's light fill (over the frosted glass, whose canvas sits behind the
+  // window's content), the chip and any description. It's the box's full height, standing on its
+  // bottom edge, and tips back by `tilt` (the about screen), into the box's foreshortened height:
+  // the glass, an upright rectangle over the box, then only shows a few px past its narrower top.
+  // A `sway` window also turns about Y with the flower, inside the tilt: no transition there, as
+  // the turn already follows the camera's easing frame by frame.
+  const face = (
+    <span
+      className="pointer-events-none absolute inset-x-0 bottom-0 block"
+      style={{
+        height: fullHeight,
+        transform: w.tilt ? `perspective(${TILT_PERSPECTIVE}px) rotateX(${w.tilt}deg)` : "none",
+        transformOrigin: "50% 100%",
+        transition: EASE_TILT,
+      }}
+    >
+      <span
+        className="absolute inset-0 block"
+        style={{
+          background: w.description ? "rgba(255, 255, 255, 0.7)" : "transparent",
+          transform: w.sway ? `perspective(${TILT_PERSPECTIVE}px) rotateY(${FLOWER_LEAN})` : "none",
+          transition: "background-color 300ms ease",
+        }}
+      >
+        {chip}
+      </span>
+    </span>
+  );
+  // The glass is an upright rectangle over its target. For a swaying window the target is a box
+  // inside it, narrowed to the turned pane's width (cos of the turn) about its middle, so the glass
+  // follows the turn instead of showing past the pane's sides.
+  const swayGlass = w.sway ? (
+    <span
+      ref={elementRef}
+      aria-hidden
+      className="glass-window pointer-events-none absolute inset-y-0 block"
+      style={{ left: "50%", width: `calc(100% * cos(${FLOWER_LEAN}))`, transform: "translateX(-50%)" }}
+    />
+  ) : null;
+  const ownRef = w.sway ? undefined : elementRef;
   // A window with an `active` state eases between its two looks.
-  const paneStyle: CSSProperties = {
-    ...style,
-    background: w.description ? "rgba(255, 255, 255, 0.7)" : "transparent",
-    transition: w.active || w.description ? STATE_EASE : undefined,
-  };
+  const paneStyle = eased(w, style);
   if (w.overlay) {
     const overlay = w.overlay;
     // Opens one of the full-screen hover screens: on hover like the old homepage markers, and on
@@ -237,7 +315,7 @@ function GlassWindow({
     // /about, the same layout as a page), otherwise the screen, so it also works on touch.
     return (
       <button
-        ref={elementRef}
+        ref={ownRef}
         data-node={w.node}
         type="button"
         className={`${WINDOW} ${FOCUS} pointer-events-auto cursor-pointer bg-transparent p-0 text-left`}
@@ -247,31 +325,33 @@ function GlassWindow({
         onFocus={() => activate(overlay)}
         onClick={() => (w.href ? router.push(w.href) : activate(overlay))}
       >
-        {chip}
+        {swayGlass}
+        {face}
       </button>
     );
   }
   return (
     <Link
-      ref={elementRef}
+      ref={ownRef}
       data-node={w.node}
       href={w.href ?? "/"}
       className={`${WINDOW} ${FOCUS} pointer-events-auto`}
       style={paneStyle}
     >
-      {chip}
+      {swayGlass}
+      {face}
     </Link>
   );
 }
 
-/** Figma Frame 16's text: Geist Medium 14px, 1.1 line height, 8px in from the top-left, 134px wide. */
-function Description({ text, width }: { text: string; width: number }) {
+/** Figma Frame 16's text: Geist Medium 14px, 1.1 line height, `at` from the top-left (Frame 16's is 8, 8), `width` wide. */
+function Description({ text, at, width }: { text: string; at: { x: number; y: number }; width: number }) {
   return (
     <span
       className="absolute block whitespace-pre-line font-medium text-black"
       style={{
-        left: "calc(8px * var(--s))",
-        top: "calc(8px * var(--s))",
+        left: `calc(${at.x}px * var(--s))`,
+        top: `calc(${at.y}px * var(--s))`,
         width: `calc(${width}px * var(--s))`,
         fontFamily: 'var(--font-geist-sans), "Geist", sans-serif',
         fontSize: "calc(14px * var(--s))",

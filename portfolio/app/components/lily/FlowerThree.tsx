@@ -22,11 +22,21 @@ import {
   HoverPlaygroundVisual,
 } from "../spline/HoverPlayground";
 import { PlaygroundVideoOverlay } from "../spline/PlaygroundVideoOverlay";
-import { HoverAboutClickCatcher, HoverAboutLinks, HoverAboutVisual } from "../spline/HoverAbout";
+import { HoverAboutClickCatcher, HoverAboutLinks } from "../spline/HoverAbout";
 import { isAnther, isPetal, isStemPart, MODEL_URL, prepareLily } from "./lily";
 import { HoverFigTreeCard } from "./HoverFigTreeCard";
 import { HoverRadioCard } from "./HoverRadioCard";
-import { FIG_TREE_SHIFT, FIGMA_ANTHERS, FIGMA_PETALS, NAV_WINDOWS, RADIO_SHIFT } from "./navWindows";
+import { HoverAboutCard } from "./HoverAboutCard";
+import {
+  ABOUT_ANTHERS,
+  ABOUT_POLAR_DEG,
+  FIG_TREE_SHIFT,
+  FIGMA_ANTHERS,
+  FIGMA_PETALS,
+  FLOWER_SWEEP_VAR,
+  NAV_WINDOWS,
+  RADIO_SHIFT,
+} from "./navWindows";
 
 // The homepage lily in plain three.js (it replaced the Spline scene in
 // components/spline/FlowerScene.tsx, which is kept but no longer used).
@@ -137,22 +147,54 @@ export function Sun() {
   );
 }
 
+/** The camera's orbit around BASELINE_TARGET: distance, angle down from overhead (polar) and resting turn (theta). */
+const RIG = (() => {
+  const d = BASELINE_CAMERA.clone().sub(BASELINE_TARGET);
+  const authored = d.length();
+  return {
+    radius: authored * ZOOM_FACTOR,
+    polar: Math.acos(THREE.MathUtils.clamp(d.y / authored, -1, 1)),
+    initialTheta: Math.atan2(d.x, d.z),
+  };
+})();
+/** The about screen's overhead angle (see ABOUT_POLAR_DEG). */
+const ABOUT_POLAR = degToRad(ABOUT_POLAR_DEG);
+/** How fast the camera rises over the flower and settles back, per frame: the windows' and the about card's ~1s. */
+const LIFT_DAMPING = 0.06;
+
+/** Puts `camera` on the orbit at `polar` and `theta`, looking where the homepage camera looks. */
+function placeOnRig(camera: THREE.Camera, polar: number, theta: number) {
+  const ring = RIG.radius * Math.sin(polar);
+  camera.position.set(
+    BASELINE_TARGET.x + ring * Math.sin(theta),
+    BASELINE_TARGET.y + RIG.radius * Math.cos(polar),
+    BASELINE_TARGET.z + ring * Math.cos(theta),
+  );
+  camera.lookAt(RENDERED_LOOK_AT);
+}
+
+/** Page px the overhead view's picture moves by, so the flower lands where the about frame has it (see Lily). */
+type Shift = { x: number; y: number };
+
+/**
+ * `overhead`: the about screen is up, so the camera rises to ABOUT_POLAR and the picture slides
+ * by `overheadShift`, both eased (`lift` 0 → 1), so the flower tips toward the viewer and drops.
+ */
 function CameraFollow({
   container,
+  overhead,
+  overheadShift,
 }: {
   container: React.RefObject<HTMLDivElement | null>;
+  overhead: boolean;
+  overheadShift: Shift | null;
 }) {
   const camera = useThree((s) => s.camera);
-  const rig = useMemo(() => {
-    const d = BASELINE_CAMERA.clone().sub(BASELINE_TARGET);
-    const authored = d.length();
-    return {
-      radius: authored * ZOOM_FACTOR,
-      polar: Math.acos(THREE.MathUtils.clamp(d.y / authored, -1, 1)),
-      initialTheta: Math.atan2(d.x, d.z),
-    };
-  }, []);
+  const size = useThree((s) => s.size);
+  const rig = RIG;
   const theta = useRef({ target: rig.initialTheta, current: rig.initialTheta });
+  // Starts lifted if the page opens on the about screen (/about), rather than rising on arrival.
+  const lift = useRef(overhead ? 1 : 0);
 
   useEffect(() => {
     // With reduced motion the camera holds its default angle instead of following the cursor.
@@ -171,16 +213,28 @@ function CameraFollow({
     return () => window.removeEventListener("pointermove", onMove);
   }, [container, rig]);
 
+  const lastSweep = useRef(NaN);
   useFrame(() => {
     const th = theta.current;
     th.current += (th.target - th.current) * FOLLOW_DAMPING;
-    const ring = rig.radius * Math.sin(rig.polar);
-    camera.position.set(
-      BASELINE_TARGET.x + ring * Math.sin(th.current),
-      BASELINE_TARGET.y + rig.radius * Math.cos(rig.polar),
-      BASELINE_TARGET.z + ring * Math.cos(th.current),
-    );
-    camera.lookAt(RENDERED_LOOK_AT);
+    // The sweep (−1 … 1, as eased as the camera) for the page around the flower: the about card's
+    // side photos lean with it (see FLOWER_SWEEP_VAR).
+    const sweep = Math.round(((th.current - rig.initialTheta) / degToRad(MAX_SWEEP_DEGREES)) * 1000) / 1000;
+    if (sweep !== lastSweep.current) {
+      lastSweep.current = sweep;
+      container.current?.style.setProperty(FLOWER_SWEEP_VAR, String(sweep));
+    }
+    const goal = overhead ? 1 : 0;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    lift.current = reduced || Math.abs(goal - lift.current) < 1e-4 ? goal : lift.current + (goal - lift.current) * LIFT_DAMPING;
+    const t = lift.current;
+    placeOnRig(camera, THREE.MathUtils.lerp(rig.polar, ABOUT_POLAR, t), th.current);
+    // Slide the picture itself (not the camera) so the flower drops without changing its angle.
+    const cam = camera as THREE.PerspectiveCamera;
+    const dx = (overheadShift?.x ?? 0) * t;
+    const dy = (overheadShift?.y ?? 0) * t;
+    if (dx || dy) cam.setViewOffset(size.width, size.height, -dx, -dy, size.width, size.height);
+    else if (cam.view?.enabled) cam.clearViewOffset();
   });
   return null;
 }
@@ -251,18 +305,44 @@ function StemInFrontPass({ canvas }: { canvas: React.RefObject<HTMLCanvasElement
   return null;
 }
 
-/** The camera at its default (no cursor) angle — what the glass windows are laid out against. */
-function baselineCamera(aspect: number) {
+/**
+ * The camera at its default (no cursor) angle — what the glass windows are laid out against — or,
+ * with `polar`, at another height on the same orbit.
+ */
+function baselineCamera(aspect: number, polar = RIG.polar) {
   const cam = new THREE.PerspectiveCamera(45, aspect, 70, 100000);
-  cam.position
-    .copy(BASELINE_TARGET)
-    .addScaledVector(BASELINE_CAMERA.clone().sub(BASELINE_TARGET), ZOOM_FACTOR);
-  cam.lookAt(RENDERED_LOOK_AT);
+  placeOnRig(cam, polar, RIG.initialTheta);
   cam.updateMatrixWorld();
   return cam;
 }
 
-function Lily({ onArtboard }: { onArtboard: (a: Artboard) => void }) {
+/** The stamen tips' centroid on screen, in page px, through `cam`. */
+function antherCentroid(scene: THREE.Object3D, cam: THREE.Camera, width: number, height: number) {
+  const v = new THREE.Vector3();
+  let x = 0;
+  let y = 0;
+  let n = 0;
+  scene.traverse((o) => {
+    const mesh = o as THREE.Mesh;
+    if (!mesh.isMesh || !mesh.visible || !isAnther(mesh)) return;
+    const pos = mesh.geometry.getAttribute("position");
+    for (let i = 0; i < pos.count; i++) {
+      v.fromBufferAttribute(pos, i).applyMatrix4(mesh.matrixWorld).project(cam);
+      x += ((v.x + 1) / 2) * width;
+      y += ((1 - v.y) / 2) * height;
+      n++;
+    }
+  });
+  return n ? { x: x / n, y: y / n } : null;
+}
+
+function Lily({
+  onArtboard,
+  onOverheadShift,
+}: {
+  onArtboard: (a: Artboard) => void;
+  onOverheadShift: (s: Shift) => void;
+}) {
   const gltf = useLoader(GLTFLoader, MODEL_URL);
   const scene = useMemo(() => {
     prepareLily(gltf.scene);
@@ -313,8 +393,18 @@ function Lily({ onArtboard }: { onArtboard: (a: Artboard) => void }) {
     const sx = (maxX - minX) / (FIGMA_PETALS.right - FIGMA_PETALS.left);
     const ty = tipY / tips;
     const sy = (maxY - ty) / (FIGMA_PETALS.bottom - FIGMA_ANTHERS.y);
-    onArtboard({ left: tipX / tips - FIGMA_ANTHERS.x * sx, top: ty - FIGMA_ANTHERS.y * sy, sx, sy });
-  }, [scene, size.width, size.height, onArtboard]);
+    const board = { left: tipX / tips - FIGMA_ANTHERS.x * sx, top: ty - FIGMA_ANTHERS.y * sy, sx, sy };
+    onArtboard(board);
+
+    // The about screen's overhead view: where the stamen tips fall from up there, and how far the
+    // picture must slide to put them where the about frame does (same frame-to-page mapping).
+    const up = antherCentroid(scene, baselineCamera(size.width / size.height, ABOUT_POLAR), size.width, size.height);
+    if (up)
+      onOverheadShift({
+        x: board.left + ABOUT_ANTHERS.x * sx - up.x,
+        y: board.top + ABOUT_ANTHERS.y * sy - up.y,
+      });
+  }, [scene, size.width, size.height, onArtboard, onOverheadShift]);
 
   return <primitive object={scene} />;
 }
@@ -367,6 +457,9 @@ function FlowerStage({
   const container = useRef<HTMLDivElement | null>(null);
   const [artboard, setArtboard] = useState<Artboard | null>(null);
   const onArtboard = useCallback((a: Artboard) => setArtboard(a), []);
+  const [overheadShift, setOverheadShift] = useState<Shift | null>(null);
+  const onOverheadShift = useCallback((s: Shift) => setOverheadShift(s), []);
+  const overhead = active === "about";
   const stemCanvas = useRef<HTMLCanvasElement | null>(null);
   const [stemClip, setStemClip] = useState<string | null>(null);
   // While a case-study card is up, the flower, its glass and the stem layer all slide aside
@@ -404,18 +497,18 @@ function FlowerStage({
   return (
     <>
       <div ref={container} className="relative h-full w-full overflow-hidden">
-        {/* The case-study card screens have no "hannah shin" behind them: the name fades out while one is up. */}
+        {/* The case-study card screens and the about screen have no "hannah shin" behind them: the
+          name fades out while one is up. */}
         <div
           className={`pointer-events-none absolute inset-0 transition-opacity duration-300 ${NO_FADE_IF_REDUCED}`}
-          style={{ opacity: cardShift !== undefined ? 0 : 1 }}
+          style={{ opacity: cardShift !== undefined || overhead ? 0 : 1 }}
         >
           {background}
         </div>
-        {/* The PLAYGROUND and ABOUT windows' full-screen hover screens, stacked as on the old
-          homepage: visuals behind the flower, click-catchers (z-5, click closes) above it, glass
-          windows (z-10) above that. */}
+        {/* The PLAYGROUND window's full-screen hover screen, stacked as on the old homepage: its
+          visual behind the flower, click-catchers (z-5, click closes) above it, glass windows
+          (z-10) above that. */}
         <HoverPlaygroundVisual />
-        <HoverAboutVisual />
         <Canvas
           style={reveal}
           className={NO_FADE_IF_REDUCED}
@@ -436,11 +529,11 @@ function FlowerStage({
         >
           <hemisphereLight args={[HEMI.sky, HEMI.ground, HEMI.intensity]} />
           <Sun />
-          <CameraFollow container={container} />
+          <CameraFollow container={container} overhead={overhead} overheadShift={overheadShift} />
           <RenderThenRefreshGlass />
           <StemInFrontPass canvas={stemCanvas} />
           <Suspense fallback={null}>
-            <Lily onArtboard={onArtboard} />
+            <Lily onArtboard={onArtboard} onOverheadShift={onOverheadShift} />
           </Suspense>
         </Canvas>
 
@@ -458,10 +551,12 @@ function FlowerStage({
           ref={stemCanvas}
           aria-hidden
           className={`pointer-events-none absolute inset-0 z-[11] h-full w-full ${NO_FADE_IF_REDUCED}`}
-          style={{ ...reveal, clipPath: stemClip ?? "inset(100%)" }}
+          // Off on the about screen: its window (with ABOUT) hides there.
+          style={{ ...reveal, clipPath: (!overhead && stemClip) || "inset(100%)" }}
         />
         <HoverFigTreeCard />
         <HoverRadioCard />
+        {artboard && <HoverAboutCard artboard={artboard} revealed={revealed} />}
         <PlaygroundVideoOverlay />
       </div>
     </>

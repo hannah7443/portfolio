@@ -52,6 +52,11 @@ export function HoverAboutClickCatcher() {
 
 /** The screens LET'S CONNECT shows on: about's, and CONTACT's, which is LET'S CONNECT alone. */
 const CONNECT_SCREENS = ["about", "contact"];
+/**
+ * The ones it shows on with the three.js flower (lily/FlowerThree): CONTACT's alone. That about
+ * screen (Figma 1194:2440) has no LET'S CONNECT.
+ */
+const LINK_SCREENS = ["contact"];
 
 /**
  * LET'S CONNECT's links, above the click-catcher (z-5) so they can be clicked, and below the
@@ -59,7 +64,7 @@ const CONNECT_SCREENS = ["about", "contact"];
  */
 export function HoverAboutLinks() {
   const { active } = useHoverFigTree();
-  const isActive = active !== null && CONNECT_SCREENS.includes(active);
+  const isActive = active !== null && LINK_SCREENS.includes(active);
 
   return (
     <div
