@@ -496,16 +496,27 @@ function Card({
             aria-hidden
             ref={(v) => {
               if (!v || !videoTime) return;
-              // In step with the same video in the cluster: jump to its playhead now, and
-              // re-align whenever they drift apart (a stall, a tab switch).
+              // In step with the same video in the cluster. A small drift is eased out by playing a
+              // touch faster or slower (a seek stutters, and lands late, as seeking takes a moment);
+              // only a big one (opening, a stall, the loop wrapping) jumps, a little ahead.
               const align = () => {
+                if (v.seeking) return;
                 const t = videoTime(v.getAttribute("src") ?? "");
-                if (t != null && Math.abs(v.currentTime - t) > 0.25)
-                  v.currentTime = t;
+                if (t == null) return;
+                const d = t - v.currentTime;
+                if (Math.abs(d) > SYNC_JUMP) {
+                  v.currentTime = Math.min(t + SYNC_LEAD, v.duration || t);
+                  v.playbackRate = 1;
+                } else {
+                  v.playbackRate =
+                    Math.abs(d) < 0.04
+                      ? 1
+                      : 1 + Math.max(-0.1, Math.min(0.1, d * 0.5));
+                }
               };
               if (v.readyState > 0) align();
               v.addEventListener("loadedmetadata", align);
-              const id = setInterval(align, 1000);
+              const id = setInterval(align, 400);
               return () => {
                 clearInterval(id);
                 v.removeEventListener("loadedmetadata", align);
@@ -731,6 +742,10 @@ function MuteButton({
     </button>
   );
 }
+
+/** The card's video re-syncs to its cluster's by a jump only past this drift (s), landing this far ahead. */
+const SYNC_JUMP = 1;
+const SYNC_LEAD = 0.15;
 
 /** Card and label copy with its [text](url) links, opening in a new tab. */
 function RichText({ text }: { text: string }) {
