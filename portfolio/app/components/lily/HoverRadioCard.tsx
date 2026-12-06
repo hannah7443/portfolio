@@ -110,7 +110,7 @@ function CardFace() {
         </span>
       </p>
 
-      <Demo src="/radio-demos/WXDU-App-v2-Demo.mp4" style={at(5, 114, 284, 306.886)} />
+      <Demo src="/radio-demos/WXDU-App-v2-Demo-hover.mp4" style={at(5, 114, 284, 306.886)} />
       <p style={{ ...LABEL, ...at(410, 132) }}>
         <span style={BACKED}>mobile app</span>
       </p>
@@ -132,7 +132,7 @@ function CardFace() {
         )),
       )}
 
-      <Demo src="/radio-demos/Dynamic-Bg-Demo.mp4" style={at(289, 419, 327, 210)} />
+      <Demo src="/radio-demos/Dynamic-Bg-Demo-hover.mp4" style={at(289, 419, 327, 210)} />
       {/* Figma crops its still from the left. */}
       <Demo src="/radio-demos/VLM-Demo-Square.mp4" style={{ ...at(1, 629, 305, 253), objectPosition: "left center" }} />
 

@@ -252,7 +252,7 @@ export function HoverCard({
       <div
         ref={cursor}
         aria-hidden
-        className="pointer-events-none fixed left-0 top-0 z-50 whitespace-nowrap px-3 py-2 text-white"
+        className="pointer-events-none fixed left-0 top-0 z-50 flex items-center gap-2 whitespace-nowrap px-3 py-2 text-white"
         style={{
           background: cursorColor,
           fontFamily: PLEX,
@@ -264,7 +264,23 @@ export function HoverCard({
         }}
       >
         VIEW CASE STUDY
+        <CursorArrow />
       </div>
     </div>
+  );
+}
+
+/** The small right arrow at the end of the cursor pills ("VIEW CASE STUDY", "MORE ABOUT ME"). */
+export function CursorArrow() {
+  return (
+    <svg width="14" height="10" viewBox="0 0 14 10" fill="none" aria-hidden>
+      <path
+        d="M1 5h11M8 1l4 4-4 4"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
   );
 }

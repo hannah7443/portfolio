@@ -1,0 +1,696 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>About · depth prototype</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/redaction-50@5/latin-400-italic.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/geist-sans@5/latin-300.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/instrument-serif@5/latin-400.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/space-mono@5/latin-400.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/inter@5/latin-400.css">
+<style>
+  /* WebGL rebuild: photos, squares, sketch lines and grid room live in one three.js scene (real depth buffer, no flicker);
+     labels + center card are a flat DOM overlay projected onto it each frame. */
+  * { box-sizing:border-box; margin:0; padding:0; }
+  html,body { height:100%; background:#000; color:#f2f2f2; overflow:hidden; font-family:"Inter",system-ui,sans-serif; -webkit-font-smoothing:antialiased; }
+  @media (prefers-reduced-motion:reduce){ *,*::before,*::after{ animation:none!important; transition:none!important; } }
+
+  #stage { position:absolute; }
+  #stage canvas { position:absolute; inset:0; display:block; }
+  #overlay { position:absolute; left:0; top:0; width:1728px; height:1117px; transform-origin:0 0; pointer-events:none; }
+
+  .lab { position:absolute; left:0; top:0; transform-origin:0 0; pointer-events:auto; cursor:pointer;
+    background:rgba(205,205,205,.9); color:#111; padding:20px 4px 4px; font-size:11px; line-height:1.18;
+    transition:filter .45s ease; }
+  .lab .tag { position:absolute; left:0; top:0; transform:translateY(-35%); background:#000; color:#fff;
+    font-family:"Space Mono",monospace; font-size:12.5px; letter-spacing:.02em; padding:1px 5px 0; white-space:nowrap;
+    border:1px solid #fff; transition:background .3s,color .3s; }
+  .lab.active .tag { background:#fff; color:#000; }
+  .lab p + p { margin-top:9px; }
+
+  #cardPos { position:absolute; left:0; top:0; transform-origin:0 0; }
+  .card { position:absolute; left:0; top:0; height:339px; transition-property:opacity,transform,width; display:flex; border:1px solid rgba(255,255,255,.75); background:#0b0b0b;
+    pointer-events:auto; transform:translate(-50%,-50%); transition:opacity .16s ease, transform .16s ease, width .3s cubic-bezier(.3,0,.2,1); }
+  .card.out { opacity:0; transform:translate(-50%,-50%) scale(.97); }
+  .card .ph { position:relative; height:100%; flex:none; overflow:hidden; transition:width .3s cubic-bezier(.3,0,.2,1); }
+  .card .ph img { width:100%; height:100%; object-fit:cover; display:block; transition:opacity .14s ease; }
+  .card .txt { flex:none !important; }
+  .card .nav { position:absolute; top:50%; transform:translateY(-50%); background:none; border:none; color:#fff; cursor:pointer;
+    font:400 40px/1 "Instrument Serif",Georgia,serif; padding:10px 12px; text-shadow:0 0 8px rgba(0,0,0,.7); opacity:.85; }
+  .card .nav:hover, .card .nav:focus-visible { opacity:1; outline:none; }
+  .card .prev { left:2px; } .card .next { right:2px; }
+  .card .dots { position:absolute; left:0; right:0; bottom:10px; display:flex; justify-content:center; gap:7px; }
+  .card .dots i { width:6px; height:6px; border-radius:50%; background:rgba(255,255,255,.45); cursor:pointer; box-shadow:0 0 4px rgba(0,0,0,.6); }
+  .card .dots i.on { background:#fff; }
+  .card .txt { flex:1; padding:14px 12px 12px; display:flex; flex-direction:column; justify-content:space-between; min-width:0; }
+  .card h1 { font-family:"Redaction 50",serif; font-style:italic; font-weight:400; font-size:34px; line-height:1.08; }   /* Figma: Redaction 50 Italic, 34px */
+  .card .body { font-size:12.4px; line-height:1.24; }
+  .card .body p + p { margin-top:11px; }
+  .card .back { font-family:"Space Mono",monospace; font-size:10.5px; opacity:.55; cursor:pointer; align-self:flex-end; margin-top:8px; }
+  .card .back:hover { opacity:1; }
+
+  #hint { position:fixed; left:18px; top:14px; font:11px "Space Mono",monospace; color:#777; letter-spacing:.04em; pointer-events:none; }
+  #ui { position:fixed; right:14px; bottom:14px; display:flex; flex-wrap:wrap; gap:14px; align-items:center;
+    font:11px "Space Mono",monospace; color:#aaa; background:rgba(20,20,20,.85); border:1px solid #333; padding:8px 12px; }
+  #ui label { display:flex; gap:6px; align-items:center; cursor:pointer; }
+  #ui input[type=range] { width:110px; accent-color:#fff; }
+  #ui button { font:inherit; color:#000; background:#ddd; border:none; padding:2px 8px; cursor:pointer; }
+  #ui button:hover { background:#fff; }
+  #nogl { position:fixed; inset:0; display:none; place-items:center; font:13px "Space Mono",monospace; color:#999; }
+</style>
+</head>
+<body>
+<div id="hint">MOVE THE MOUSE · HOVER A CLUSTER TO FOCUS IT · CLICK TO OPEN ITS CARD</div>
+<div id="stage"><div id="overlay"><div id="cardPos"><div class="card" id="card"></div></div></div></div>
+<div id="nogl">This prototype needs WebGL.</div>
+<div id="ui">
+  <label>DEPTH <input id="depth" type="range" min="0" max="1.6" step="0.01" value="1"></label>
+  <label><input id="blur" type="checkbox" checked> BLUR</label>
+  <label><input id="motion" type="checkbox" checked> MOTION</label>
+  <label><input id="fill" type="checkbox" checked> FILL</label>
+  <label><input id="grid" type="checkbox" checked> GRID</label>
+  <span>SEED <b id="seed"></b></span>
+  <button id="reseed">RESEED</button>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+{
+/* ================= data ================= */
+const IMG = {"art1": "/about/art1.jpg", "art2": "/about/art2.jpg", "cafe1": "/about/cafe1.jpg", "cafe2": "/about/cafe2.jpg", "card_art": "/about/card_art.jpg", "card_cafe": "/about/card_cafe.jpg", "card_dj": "/about/card_dj.jpg", "card_figma": "/about/card_figma.jpg", "card_piano": "/about/card_piano.jpg", "duke1": "/about/duke1.jpg", "duke2": "/about/duke2.jpg", "figma1": "/about/figma1.jpg", "figma2": "/about/figma2.jpg", "figma3": "/about/figma3.jpg", "hero": "/about/hero.jpg", "piano": "/about/piano.jpg", "wxdu": "/about/wxdu.jpg", "wxdu2": "/about/wxdu2.jpg", "wxduvid": "/about/wxduvid.jpg"};
+const CARDS = {
+  intro: { title:"Hi, I’m Hannah!", img:"hero", w:449, body:[
+    "I’m a Duke student studying Computational Media, an interdepartmental major between CS and Visual Media.",
+    "I approach design from an interdisciplinary lens, drawing inspiration from multimedia, sound, and computation."] },
+  duke: { title:"Duke University", img:"duke1", w:449, body:[
+    "CS + Visual Media Major [Computational Media].", "Music Minor.",
+    "(placeholder — no Duke card in the Figma file yet)"] },
+  piano: { title:"Classical Piano", img:"card_piano", w:449, tw:268, body:[
+    "Classical piano is a form of self-expression and comfort for me. Learning new pieces of music reminds me that the creative process is a journey to enjoy in itself. I particularly find joy in performing for my friends, sharing my musical interpretations with others, and exploring new genres.",
+    "Currently, my favorite genre of classical music is Impressionism - Ravel and Debussy influence me as a musician and artist.",
+    "I truly find community in music, and will always hold it close to my heart."] },
+  figma: { title:"Figma Campus Leader", img:"card_figma", w:450, tw:342, body:[
+    "As a Figma Campus Leader at Duke, I host events to grow the design community on campus! From hosting workshops featuring product design educators at Figma to turning a classroom into a matcha cafe for an evening, I love talking to others about all things design."] },
+  art: { title:"Art - Hannah’s Mosaic", img:"card_art", w:251, tw:420, body:[
+    "As an artist, I am deeply interested in exploring ‘gray areas’ of human experience, such as inexplicable emotions and experiences.",
+    "Many of my experiments draw on intersections between computational art, creative coding, mixed media, sound, and nature. I like to consider this intersection my ‘mosaic of creativity’, and I post my experiments online @hannahs.mosaic. You can also view them on the Playground section of this website!",
+    "Ultimately, I want to draw attention to what truly makes us human in the age of AI through my art."] },
+  dj: { title:"WXDU College Radio DJ", img:"card_dj", w:180, tw:470, body:[
+    "In addition to leading design for WXDU, Duke & Durham’s radio station, I am a Radio DJ! I host a show every Wednesday, from 8-9 PM, where I play songs from rock and shoegaze to jazz and electronic experimental music. Tune in here!",
+    "WXDU is a truly unique corner within Duke and beyond. Highlighting indie artists and local music, it’s a sound hub that I look forward to entering each week for my show. I also enjoy connecting to the Durham community through talking to other community members and highlighting local events through saying PSAs during my show."] },
+  cafe: { title:"Cafe Enthusiast", img:"card_cafe", w:253, tw:300, body:[
+    "My go-to spot for locking in is at a cafe. I’m always on the quest to find the perfect cafe spot. And if you ask if I have room for a sweet treat, the answer is always yes (my current favorite in NYC: thai tea bingsoo from Chong).",
+    "View my rankings on beli here. I take it very seriously!!"] },
+};
+
+/* Figma coordinates (about-3d frame). z = depth in px, negative = farther away. */
+const CLUSTERS = [
+  { id:"duke", z:-280, box:[82,87,480,377], items:[
+      ["duke1",208,87,271,204], ["duke2",82,158,173,219]],
+    lab:{ x:237,y:250,w:172,h:86, tag:"DUKE UNIVERSITY", body:["CS + Visual Media Major [Computational Media]","Music Minor"] } },
+  { id:"piano", z:-460, box:[692,58,1107,301], items:[["piano",692,58,314,207]],
+    lab:{ x:892,y:188,w:215,h:113, tag:"CLASSICAL PIANIST", body:["Trained @ Manhattan School of Music Precollege for 6 years. Currently pursuing a music minor at Duke."] } },
+  { id:"figma", z:90, box:[1305,210,1692,575], items:[
+      ["figma1",1305,210,209,209], ["figma3",1501,221,191,143], ["figma2",1511,364,172,211]],
+    lab:{ x:1337,y:400,w:189,h:107, tag:"FIGMA CAMPUS LEADER", body:["As a Figma Campus Leader at Duke, I focus on growing Duke’s design community. We’ve hosted Matcha Cafe Figma workshops, portfolio workshops, and more!"] } },
+  { id:"dj", z:230, box:[141,656,451,995], items:[
+      ["wxduvid",182,656,124,221], ["wxdu2",141,820,131,175], ["wxdu",272,848,179,134]],
+    lab:{ x:287,y:780,w:153,h:68, tag:"WXDU COLLEGE RADIO DJ!", body:["Tune in every Wednesday from 8-9 PM to hear my jazz-rock fusion show!"] } },
+  { id:"art", z:-170, box:[677,748,1093,1085], items:[
+      ["art1",849,760,244,325], ["art2",677,788,187,249]],
+    lab:{ x:771,y:748,w:223,h:122, tag:"ARTIST", body:["At the intersection of creative coding, mixed media, and sound, I create art that explores human connection & experiences."] } },
+  { id:"cafe", z:-560, box:[1378,723,1675,1057], items:[
+      ["cafe2",1378,836,166,221], ["cafe1",1507,723,168,224]],
+    lab:{ x:1462,y:925,w:162,h:97, tag:"CAFE ENTHUSIAST", body:["My best lock-in sessions happen at my favorite cafes. I’m always on the quest to find the perfect cafe spot - view my rankings on my beli here!"] } },
+];
+const HERO = { id:"intro", z:0, box:[527,361,1200,700] };
+
+const SQUARES = [{"id":"1197:527","grp":"Group 74","own":"dj","w":42.84,"h":45.14,"m":[1,0,93,0,1,810.2],"fill":false,"sw":0.77},{"id":"1197:528","grp":"Group 74","own":"dj","w":42.84,"h":45.14,"m":[1,0,135.32,0,1,810.2],"fill":true,"sw":0.77},{"id":"1197:529","grp":"Group 74","own":"dj","w":42.84,"h":45.14,"m":[1,0,135.32,0,1,766],"fill":false,"sw":0.77},{"id":"1197:530","grp":"Group 74","own":"dj","w":42.84,"h":45.14,"m":[1,0,177.63,0,1,766],"fill":false,"sw":0.77},{"id":"1197:562","grp":"Group 75","own":"dj","w":67.62,"h":71.24,"m":[0,1,470.76,-1,0,874.21],"fill":false,"sw":1.21},{"id":"1197:563","grp":"Group 75","own":"dj","w":67.62,"h":71.24,"m":[0,1,470.76,-1,0,807.41],"fill":true,"sw":1.21},{"id":"1197:564","grp":"Group 75","own":"dj","w":67.62,"h":71.24,"m":[0,1,401,-1,0,807.41],"fill":false,"sw":1.21},{"id":"1197:565","grp":"Group 75","own":"dj","w":67.62,"h":71.24,"m":[0,1,401,-1,0,740.62],"fill":false,"sw":1.21},{"id":"1197:493","grp":"Group 78","own":"duke","w":23.06,"h":24.29,"m":[1,0,169,0,1,76],"fill":true,"sw":0.41},{"id":"1197:494","grp":"Group 78","own":"duke","w":23.06,"h":24.29,"m":[1,0,169,0,1,99.88],"fill":false,"sw":0.41},{"id":"1197:495","grp":"Group 78","own":"duke","w":23.06,"h":24.29,"m":[1,0,169,0,1,124.17],"fill":false,"sw":0.41},{"id":"1197:496","grp":"Group 78","own":"duke","w":23.06,"h":24.29,"m":[1,0,191.61,0,1,100.15],"fill":true,"sw":0.41},{"id":"1197:522","grp":"Group 76","own":"duke","w":47.84,"h":50.41,"m":[1,0,456.02,0,1,151.93],"fill":true,"sw":0.85},{"id":"1197:523","grp":"Group 76","own":"duke","w":47.84,"h":50.41,"m":[1,0,456.02,0,1,202.34],"fill":false,"sw":0.85},{"id":"1197:524","grp":"Group 76","own":"duke","w":47.84,"h":50.41,"m":[1,0,502.16,0,1,101.52],"fill":false,"sw":0.85},{"id":"1210:582","grp":"Group 79","own":"~duke","w":32.14,"h":33.86,"m":[0,-1,199,1,0,375],"fill":true,"sw":0.57},{"id":"1210:583","grp":"Group 79","own":"~duke","w":32.14,"h":33.86,"m":[0,-1,165.72,1,0,375],"fill":false,"sw":0.57},{"id":"1210:584","grp":"Group 79","own":"~duke","w":32.14,"h":33.86,"m":[0,-1,131.86,1,0,375],"fill":false,"sw":0.57},{"id":"1210:585","grp":"Group 79","own":"~duke","w":32.14,"h":33.86,"m":[0,-1,164.18,1,0,398.62],"fill":true,"sw":0.57},{"id":"1224:668","grp":"Group 80","own":"piano","w":40.39,"h":42.55,"m":[0,-1,788.93,-1,0,312],"fill":true,"sw":0.72},{"id":"1224:669","grp":"Group 80","own":"piano","w":40.39,"h":42.55,"m":[0,-1,747.11,-1,0,312],"fill":false,"sw":0.72},{"id":"1224:670","grp":"Group 80","own":"piano","w":40.39,"h":42.55,"m":[0,-1,704.55,-1,0,312],"fill":false,"sw":0.72},{"id":"1224:671","grp":"Group 80","own":"piano","w":40.39,"h":42.55,"m":[0,-1,746.63,-1,0,272.39],"fill":true,"sw":0.72},{"id":"1228:830","grp":"pillar-1","own":"~duke","w":67.62,"h":71.24,"m":[1,0,325,0,1,360.23],"fill":false,"sw":1.21},{"id":"1228:831","grp":"pillar-1","own":"~duke","w":67.62,"h":71.24,"m":[1,0,391.79,0,1,360.23],"fill":true,"sw":1.21},{"id":"1228:833","grp":"pillar-1","own":"~duke","w":67.62,"h":71.24,"m":[1,0,391.79,0,1,290.47],"fill":false,"sw":1.21},{"id":"1228:834","grp":"pillar-1","own":"~duke","w":67.62,"h":71.24,"m":[1,0,391.79,0,1,431.47],"fill":false,"sw":1.21,"snapped":true},{"id":"1228:835","grp":"pillar-1","own":"~duke","w":67.62,"h":71.24,"m":[1,0,458.59,0,1,290.47],"fill":false,"sw":1.21},{"id":"1228:836","grp":"pillar-1","own":"~duke","w":53.08,"h":79.48,"m":[1,0,512.49,0,1,276],"fill":true,"sw":1.21,"t3":[7.49,-26.33,60.32,-0.92]},{"id":"1197:548","grp":"Group 77","own":"figma","w":45.26,"h":47.68,"m":[0,1,1456.13,-1,0,606],"fill":true,"sw":0.81},{"id":"1197:549","grp":"Group 77","own":"figma","w":45.26,"h":47.68,"m":[0,1,1503.81,-1,0,606],"fill":false,"sw":0.81},{"id":"1197:550","grp":"Group 77","own":"figma","w":45.26,"h":47.68,"m":[0,1,1408.45,-1,0,562.36],"fill":false,"sw":0.81},{"id":"1228:812","grp":"pillar-3","own":"~piano","w":76.89,"h":81.01,"m":[0,1,1228.77,-1,0,324.54],"fill":false,"sw":1.37},{"id":"1228:813","grp":"pillar-3","own":"~piano","w":76.89,"h":81.01,"m":[0,1,1228.77,-1,0,248.59],"fill":true,"sw":1.37},{"id":"1228:815","grp":"pillar-3","own":"~piano","w":76.89,"h":81.01,"m":[0,1,1149.46,-1,0,248.59],"fill":false,"sw":1.37},{"id":"1228:816","grp":"pillar-3","own":"~piano","w":76.89,"h":81.01,"m":[0,1,1309.78,-1,0,248.59],"fill":false,"sw":1.37,"snapped":true},{"id":"1228:817","grp":"pillar-3","own":"~piano","w":76.89,"h":81.01,"m":[0,1,1149.46,-1,0,172.65],"fill":false,"sw":1.37},{"id":"1228:818","grp":"pillar-3","own":"~piano","w":60.36,"h":90.37,"m":[0,1,1133,-1,0,111.36],"fill":true,"sw":1.37,"t3":[8.51,-26.33,60.32,-0.92]},{"id":"1228:821","grp":"pillar-2","own":"~cafe","w":76.89,"h":81.01,"m":[0,-1,1319.47,1,0,637],"fill":false,"sw":1.37},{"id":"1228:822","grp":"pillar-2","own":"~cafe","w":76.89,"h":81.01,"m":[0,-1,1319.47,1,0,712.95],"fill":true,"sw":1.37},{"id":"1228:824","grp":"pillar-2","own":"~cafe","w":76.89,"h":81.01,"m":[0,-1,1398.79,1,0,712.95],"fill":false,"sw":1.37},{"id":"1228:825","grp":"pillar-2","own":"~cafe","w":76.89,"h":81.01,"m":[0,-1,1238.46,1,0,712.95],"fill":false,"sw":1.37,"snapped":true},{"id":"1228:826","grp":"pillar-2","own":"~cafe","w":76.89,"h":81.01,"m":[0,-1,1398.79,1,0,788.89],"fill":false,"sw":1.37},{"id":"1228:827","grp":"pillar-2","own":"~cafe","w":60.36,"h":90.37,"m":[0,-1,1415.24,1,0,850.18],"fill":true,"sw":1.37,"t3":[8.51,-26.33,60.32,-0.92]},{"id":"1197:532","grp":"Group 75b","own":"art","w":45.56,"h":48,"m":[1,0,1039.22,0,1,1050.78],"fill":true,"sw":0.81},{"id":"1210:587","grp":"Group 75b","own":"art","w":45.56,"h":48,"m":[1,0,996.22,0,1,1050.78],"fill":false,"sw":0.81},{"id":"1197:533","grp":"Group 75b","own":"art","w":45.56,"h":48,"m":[1,0,1084.22,0,1,1050.78],"fill":false,"sw":0.81},{"id":"1197:534","grp":"Group 75b","own":"art","w":45.56,"h":48,"m":[1,0,1084.22,0,1,1003.78],"fill":true,"sw":0.81},{"id":"1197:535","grp":"Group 75b","own":"art","w":45.56,"h":48,"m":[1,0,1129.22,0,1,1003.78],"fill":false,"sw":0.81}];
+
+/* Duke card copy from Figma "duke card" (1210:589 / 1223:630) */
+CARDS.duke = { title: "@ Duke", tw: 222, body: [
+  "I\u2019m currently pursuing a Bachelor\u2019s Degree in Computational Media, an interdepartmental major between the CS and Visual & Media Departments at Duke. I\u2019m also pursuing a Music Minor.",
+  "Outside of academics, I\u2019m involved in the Duke Product Lab, Computing Team @ WXDU (Duke & Durham\u2019s radio station), Figma @ Duke, and Duke Music."] };
+/* carousel: every photo of the cluster, as [image key, width/height]. The card is always 339 tall;
+   its photo pane is 339 × aspect wide and the text pane keeps the card's own width, so the card resizes per photo
+   (like the two Figma duke cards: 451 + 222 = 673 for the chapel, 268 + 226 = 494 for the portrait). */
+const CARD_H = 339;
+const CAROUSEL = {
+  intro: [["hero", 449/337]],
+  duke:  [["duke1", 271/204], ["duke2", 173/219]],
+  piano: [["card_piano", 449/339]],
+  figma: [["card_figma", 450/338], ["figma1", 1], ["figma2", 172/211]],
+  dj:    [["card_dj", 180/339], ["wxdu2", 131/175], ["wxdu", 179/134]],
+  art:   [["card_art", 254/339], ["art1", 244/325]],
+  cafe:  [["card_cafe", 254/339], ["cafe2", 166/221]],
+};
+/* a cluster photo that is shown in the carousel under a sharper card crop */
+const PHOTO_ALIAS = { piano: "card_piano", figma3: "card_figma", wxduvid: "card_dj", art2: "card_art", cafe1: "card_cafe" };
+
+/* ================= config ================= */
+const P = 1600, CX = 864, CY = 558, FW = 1728, FH = 1117;
+const SIZE_COMP = 0.35;
+const PLANES_LIVE = 24, MAX_PLANE_OVERLAP = .08;
+/* (CARD_ZONE is widened once CARDS/CAROUSEL are known) */
+const ROOM = { hw: 1500, hh: 1000, front: 300, back: -6000, cell: 250 };
+let CARD_ZONE = [440, 335, 1288, 726];   // recomputed below from the widest carousel slide
+const KEEP_CLEAR = [[170, 644, 318, 889]];          // the WXDU radio video
+const CLUSTER_WEIGHT = { dj: .35 };
+
+/* ================= helpers ================= */
+function mulberry32(a){ return function(){ a|=0; a=a+0x6D2B79F5|0; let t=Math.imul(a^a>>>15,1|a);
+  t=t+Math.imul(t^t>>>7,61|t)^t; return ((t^t>>>14)>>>0)/4294967296; }; }
+let SEED = (Math.random()*9999)|0, rng = mulberry32(SEED);
+const random = (a=1,b) => b===undefined ? rng()*a : a + rng()*(b-a);
+const pick = arr => arr[(rng()*arr.length)|0];
+const clamp = (v,a,b) => Math.max(a,Math.min(b,v));
+const shuffle = a => { for (let i=a.length-1;i>0;i--){ const j=(rng()*(i+1))|0; [a[i],a[j]]=[a[j],a[i]]; } return a; };
+const overlaps = (a, b) => a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
+const area = b => Math.max(0, b[2]-b[0]) * Math.max(0, b[3]-b[1]);
+function overlapFrac(a, b){ const i = [Math.max(a[0],b[0]), Math.max(a[1],b[1]), Math.min(a[2],b[2]), Math.min(a[3],b[3])];
+  return (i[2] <= i[0] || i[3] <= i[1]) ? 0 : area(i) / Math.max(1, Math.min(area(a), area(b))); }
+const boxDist = (x, y, b) => Math.hypot(Math.max(b[0]-x, 0, x-b[2]), Math.max(b[1]-y, 0, y-b[3]));
+let epoch = 0;
+const later = (fn, ms) => { const e = epoch; setTimeout(() => { if (e === epoch) fn(); }, ms); };
+
+/* screen target (sx,sy) in Figma px + depth z  ->  three.js position + scale (lands on the Figma spot) */
+function place(sx, sy, z){
+  const f = (P - z) / P, k = Math.pow(f, SIZE_COMP);
+  return { x: (sx - CX) * f, y: -(sy - CY) * f, z, k };
+}
+function cues(z){
+  return { blur: z < 0 ? -z/400 : z/520, bright: clamp(1 + z/1300, .5, 1.06), gray: clamp(.95 + z/1600, .55, 1) };
+}
+
+/* ================= state ================= */
+let depthK = 1, blurOn = true, fillOn = true, gridOn = true;
+let motionOn = !matchMedia("(prefers-reduced-motion: reduce)").matches;
+let active = "intro";
+const clusters = {};          // id -> {def, group, k, photos:[], lab, bias, bright, tBias, tBright, pulse}
+let groups = [], squares = [];
+
+/* ================= three.js setup ================= */
+let renderer;
+try { renderer = new THREE.WebGLRenderer({ antialias: true }); }
+catch (e) { document.getElementById("nogl").style.display = "grid"; throw e; }
+renderer.setClearColor(0x000000, 1);
+const stage = document.getElementById("stage"), overlay = document.getElementById("overlay");
+stage.prepend(renderer.domElement);
+renderer.domElement.setAttribute("aria-hidden", "true");
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0x000000, 2500, 7600);
+const camera = new THREE.PerspectiveCamera(2 * Math.atan((FH/2) / P) * 180/Math.PI, FW/FH, 1, 20000);
+camera.position.set(0, 0, P);
+const world = new THREE.Group(); scene.add(world);
+
+let fitF = 1, stageX = 0, stageY = 0;
+function fit(){
+  fitF = Math.min(innerWidth/FW, innerHeight/FH);
+  stageX = (innerWidth - FW*fitF)/2; stageY = (innerHeight - FH*fitF)/2;
+  Object.assign(stage.style, { left: stageX+"px", top: stageY+"px", width: FW*fitF+"px", height: FH*fitF+"px" });
+  renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
+  renderer.setSize(FW*fitF, FH*fitF);
+  overlay.style.transform = `scale(${fitF})`;
+}
+
+/* ---------- grid room ---------- */
+let room;
+function mkRoom(){
+  const { hw, hh, front, back, cell } = ROOM, v = [];
+  const seg = (a, b) => v.push(...a, ...b);
+  for (let z = front; z >= back; z -= cell){                     // rings
+    seg([-hw,-hh,z],[hw,-hh,z]); seg([-hw,hh,z],[hw,hh,z]); seg([-hw,-hh,z],[-hw,hh,z]); seg([hw,-hh,z],[hw,hh,z]);
+  }
+  for (let x = -hw; x <= hw + .1; x += cell){ seg([x,-hh,front],[x,-hh,back]); seg([x,hh,front],[x,hh,back]); }   // floor/ceiling
+  for (let y = -hh; y <= hh + .1; y += cell){ seg([-hw,y,front],[-hw,y,back]); seg([hw,y,front],[hw,y,back]); }   // walls
+  seg([-hw,-hh,back],[hw,-hh,back]); seg([hw,-hh,back],[hw,hh,back]); seg([hw,hh,back],[-hw,hh,back]); seg([-hw,hh,back],[-hw,-hh,back]);
+  const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.Float32BufferAttribute(v, 3));
+  room = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0x4a4a4a, fog: true, depthWrite: false }));
+  room.renderOrder = -1; world.add(room);
+}
+
+/* ---------- photos ---------- */
+const PHOTO_VS = `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`;
+const PHOTO_FS = `uniform sampler2D map; uniform float uBias, uBright; uniform vec2 uB; varying vec2 vUv;
+  void main(){ vec4 c = texture2D(map, vUv, uBias); c.rgb *= uBright;
+    if (vUv.x < uB.x || vUv.x > 1.0 - uB.x || vUv.y < uB.y || vUv.y > 1.0 - uB.y) c.rgb = mix(c.rgb, vec3(1.0), .55);
+    gl_FragColor = vec4(c.rgb, 1.0); }`;
+const loader = new THREE.TextureLoader();
+const photoMeshes = [];
+function photoMesh(key, w, h){
+  const tex = loader.load(IMG[key]); tex.anisotropy = 4;
+  const mat = new THREE.ShaderMaterial({ vertexShader: PHOTO_VS, fragmentShader: PHOTO_FS,
+    uniforms: { map: { value: tex }, uBias: { value: 0 }, uBright: { value: 1 }, uB: { value: new THREE.Vector2(1.1/w, 1.1/h) } } });
+  return new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+}
+
+/* ---------- clusters ---------- */
+function mkCluster(def){
+  const [x0,y0,x1,y1] = def.box, cx = (x0+x1)/2, cy = (y0+y1)/2;
+  const group = new THREE.Group(); world.add(group);
+  const c = { def, group, cx, cy, photos: [], bias: 0, bright: 1, pulse: 0 };
+  def.items.forEach(([key,x,y,w,h], i) => {
+    const m = photoMesh(key, w, h);
+    m.position.set(x + w/2 - cx, -(y + h/2 - cy), i * 10);
+    m.userData.cluster = def.id; m.userData.key = key; group.add(m); c.photos.push(m); photoMeshes.push(m);
+  });
+  const L = def.lab, lab = document.createElement("div");
+  lab.className = "lab"; lab.style.width = L.w + "px"; lab.style.minHeight = L.h + "px";
+  lab.innerHTML = `<span class="tag">${L.tag}</span>` + L.body.map(t => `<p>${t}</p>`).join("");
+  lab.addEventListener("pointerenter", () => { labelHover = def.id; });
+  lab.addEventListener("pointerleave", () => { if (labelHover === def.id) labelHover = null; });
+  lab.addEventListener("click", () => select(def.id));
+  overlay.insertBefore(lab, overlay.firstChild);
+  c.lab = lab; c.labAnchor = new THREE.Vector3(L.x - cx, -(L.y - cy), def.items.length * 10 + 30);
+  clusters[def.id] = c;
+}
+function layoutClusters(){
+  for (const id in clusters){
+    const c = clusters[id], z = c.def.z * depthK, p = place(c.cx, c.cy, z), q = cues(z);
+    c.group.position.set(p.x, p.y, p.z); c.k = p.k; c.group.scale.setScalar(p.k);
+    c.baseBias = blurOn ? q.blur * .9 : 0; c.baseBright = q.bright; c.z = z;
+    c.lab.style.filter = hoverId === id ? "none" : `blur(${(blurOn ? q.blur * .6 : 0).toFixed(2)}px) brightness(${q.bright.toFixed(3)})`;
+  }
+}
+
+/* ---------- squares: one InstancedMesh per rigid group ---------- */
+const SQ_VS = `attribute float aOn; attribute float aFill; attribute vec2 aStroke;
+  varying float vOn; varying float vFill; varying vec2 vS; varying vec2 vUv;
+  void main(){ vOn = aOn; vFill = aFill; vS = aStroke; vUv = uv;
+    gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0); }`;
+const SQ_FS = `uniform float uGray; varying float vOn; varying float vFill; varying vec2 vS; varying vec2 vUv;
+  void main(){ if (vOn < .5) discard;
+    bool edge = vUv.x < vS.x || vUv.x > 1.0 - vS.x || vUv.y < vS.y || vUv.y > 1.0 - vS.y;
+    if (!edge && vFill < .5) discard;
+    gl_FragColor = vec4(vec3(uGray), 1.0); }`;
+const unitQuad = new THREE.PlaneGeometry(1, 1);
+
+/* cells: [{x, y, w, h, sw, base}] in group-local three coords (cell centers) */
+function makeGroup(opts, cells){
+  const n = cells.length, geo = unitQuad.clone();
+  const aOn = new Float32Array(n), aFill = new Float32Array(n), aStroke = new Float32Array(n*2);
+  const mat = new THREE.ShaderMaterial({ vertexShader: SQ_VS, fragmentShader: SQ_FS, side: THREE.DoubleSide, uniforms: { uGray: { value: 1 } } });
+  const mesh = new THREE.InstancedMesh(geo, mat, n); mesh.frustumCulled = false;
+  const m4 = new THREE.Matrix4();
+  const g = Object.assign({ mesh, mat, sq: [], lids: [], aOn, aFill, dirty: true }, opts);
+  cells.forEach((c, i) => {
+    m4.makeScale(c.w, c.h, 1); m4.setPosition(c.x, c.y, 0); mesh.setMatrixAt(i, m4);
+    aStroke[i*2] = c.sw / c.w; aStroke[i*2+1] = c.sw / c.h;
+    g.sq.push({ g, i, base: c.base, filled: false, on: false, x: c.x, y: c.y, w: c.w, h: c.h });
+  });
+  geo.setAttribute("aOn", new THREE.InstancedBufferAttribute(aOn, 1));
+  geo.setAttribute("aFill", new THREE.InstancedBufferAttribute(aFill, 1));
+  geo.setAttribute("aStroke", new THREE.InstancedBufferAttribute(aStroke, 2));
+  groups.push(g); squares.push(...g.sq);
+  return g;
+}
+function setOn(s, on){ s.on = on; s.g.aOn[s.i] = on ? 1 : 0; s.g.dirty = true; }
+function setFill(s, on){ s.filled = on; s.g.aFill[s.i] = on ? 1 : 0; s.g.dirty = true; }
+function groupOn(g, on){ g.sq.forEach(s => setOn(s, on)); g.lids.forEach(l => l.visible = on); }
+function disposeGroup(g){
+  if (g.lines) killLines(g);
+  g.mesh.parent && g.mesh.parent.remove(g.mesh); g.mesh.geometry.dispose(); g.mat.dispose();
+  g.lids.forEach(l => { l.children[0].geometry.dispose(); l.children[0].material.dispose(); });
+}
+
+/* her original Figma squares (rigid groups; lids become real hinged faces) */
+function corners(s){ const [a,c,tx,b,d,ty] = s.m; return [[0,0],[s.w,0],[s.w,s.h],[0,s.h]].map(([x,y]) => [a*x + c*y + tx, b*x + d*y + ty]); }
+function aabb(pts){ const xs = pts.map(p=>p[0]), ys = pts.map(p=>p[1]); return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]; }
+function addOriginalSquares(){
+  const byGrp = {};
+  SQUARES.forEach(src => (byGrp[src.grp] ||= []).push(src));
+  Object.entries(byGrp).forEach(([name, srcs]) => {
+    const own = srcs[0].own, flat = srcs.filter(s => !s.t3), lids = srcs.filter(s => s.t3);
+    const qs = flat.map(s => aabb(corners(s)));
+    const box = qs.reduce((b, q) => [Math.min(b[0],q[0]),Math.min(b[1],q[1]),Math.max(b[2],q[2]),Math.max(b[3],q[3])], [1e9,1e9,-1e9,-1e9]);
+    const gcx = (box[0]+box[2])/2, gcy = (box[1]+box[3])/2;
+    const cells = flat.map((s, i) => { const q = qs[i]; return { x: (q[0]+q[2])/2 - gcx, y: -((q[1]+q[3])/2 - gcy), w: q[2]-q[0], h: q[3]-q[1], sw: s.sw, base: s.fill }; });
+    const local = !own.startsWith("~");
+    const g = makeGroup({ id: name, own, gen: false, box, cx: gcx, cy: gcy, w: box[2]-box[0], h: box[3]-box[1], local }, cells);
+    /* lids: hinge each to the nearest square's facing edge, folded 90° back into the screen */
+    lids.forEach(L => {
+      const lq = aabb(corners(L)), lx = (lq[0]+lq[2])/2, ly = (lq[1]+lq[3])/2;
+      let best = null; qs.forEach(q => { const d = Math.hypot(lx - (q[0]+q[2])/2, ly - (q[1]+q[3])/2); if (!best || d < best.d) best = { q, d }; });
+      const q = best.q, dx = lx - (q[0]+q[2])/2, dy = ly - (q[1]+q[3])/2;
+      const side = Math.abs(dy) >= Math.abs(dx) ? (dy < 0 ? "t" : "b") : (dx < 0 ? "l" : "r");
+      const ew = q[2]-q[0], eh = q[3]-q[1], depth = Math.min(ew, eh), mx = (q[0]+q[2])/2 - gcx, my = -((q[1]+q[3])/2 - gcy);
+      const pivot = new THREE.Object3D(), horiz = side === "t" || side === "b";
+      const face = new THREE.Mesh(new THREE.PlaneGeometry(horiz ? ew : depth, horiz ? depth : eh),
+                                  new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide }));
+      if (side === "t"){ pivot.position.set(mx, my + eh/2, 0); face.position.y = depth/2; pivot.rotation.x = -Math.PI/2; }
+      if (side === "b"){ pivot.position.set(mx, my - eh/2, 0); face.position.y = -depth/2; pivot.rotation.x = Math.PI/2; }
+      if (side === "r"){ pivot.position.set(mx + ew/2, my, 0); face.position.x = depth/2; pivot.rotation.y = Math.PI/2; }
+      if (side === "l"){ pivot.position.set(mx - ew/2, my, 0); face.position.x = -depth/2; pivot.rotation.y = -Math.PI/2; }
+      pivot.add(face); g.mesh.add(pivot); g.lids.push(pivot); pivot.visible = false;
+    });
+    if (local){
+      const c = clusters[own];
+      g.zOff = own === "dj" ? -random(70, 140) : rng() < .5 ? random(90, 140) : -random(70, 150);
+      g.mesh.position.set(gcx - c.cx, -(gcy - c.cy), g.zOff);
+      c.group.add(g.mesh);
+    } else {
+      const target = CLUSTERS.find(c => c.id === own.slice(1));
+      const zAt = (x, y) => { const dh = boxDist(x, y, HERO.box), dc = boxDist(x, y, target.box); return target.z * dh / (dh + dc + 1e-6); };
+      g.zBase = zAt(gcx, gcy);
+      world.add(g.mesh);
+    }
+  });
+}
+
+/* floating planes (the video's look): carved grids + blocks, tucked in front of / behind the image clusters */
+function carve(cells, frac){
+  const key = (x,y) => x + "," + y, set = new Set(cells.map(([x,y]) => key(x,y)));
+  const nb = (x,y) => [[1,0],[-1,0],[0,1],[0,-1]].filter(([dx,dy]) => set.has(key(x+dx,y+dy))).length;
+  const connected = () => { const start = set.values().next().value; if (!start) return true;
+    const seen = new Set([start]), q = [start];
+    while (q.length){ const [x,y] = q.pop().split(",").map(Number);
+      for (const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){ const k = key(x+dx,y+dy); if (set.has(k) && !seen.has(k)){ seen.add(k); q.push(k); } } }
+    return seen.size === set.size; };
+  let left = Math.round(cells.length * frac), guard = 0;
+  while (left > 0 && guard++ < 400){
+    const live = [...set].map(k => k.split(",").map(Number)), edge = live.filter(([x,y]) => nb(x,y) < 4), cand = edge.filter(([x,y]) => nb(x,y) <= 2);
+    const [x,y] = pick(cand.length && rng() < .8 ? cand : edge);
+    set.delete(key(x,y)); if (!connected()){ set.add(key(x,y)); continue; } left--;
+  }
+  return [...set].map(k => k.split(",").map(Number));
+}
+function planeCells(){
+  if (rng() < .45){
+    const cols = (random(3, 8))|0, rows = (random(3, 8))|0; let cells = [];
+    for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) cells.push([x, y]);
+    cells = carve(cells, random(.22, .45));
+    return { cells: cells.map(([x,y]) => [x, y, rng() < .28]), cw: random(11, 22) };
+  }
+  const n = (random(2, 9))|0, cells = [[0,0]], seen = new Set(["0,0"]), wide = rng() < .35;
+  while (cells.length < n){ const [px,py] = pick(cells), [dx,dy] = pick(wide ? [[0,1],[0,1],[1,0],[0,-1]] : [[1,0],[-1,0],[0,1],[0,-1]]);
+    const k = (px+dx) + "," + (py+dy); if (!seen.has(k)){ seen.add(k); cells.push([px+dx, py+dy]); } }
+  return { cells: cells.map(([x,y]) => [x, y, rng() < .7]), cw: random(16, 44) };
+}
+const labelRects = () => CLUSTERS.map(c => [c.lab.x - 8, c.lab.y - 14, c.lab.x + c.lab.w + 8, c.lab.y + c.lab.h + 8]);
+const boxOf = g => [g.cx - g.w/2, g.cy - g.h/2, g.cx + g.w/2, g.cy + g.h/2];
+
+function spawnPlane(){
+  const labs = labelRects();
+  for (let tries = 0; tries < 90; tries++){
+    const spec = planeCells(), cw = spec.cw, ch = cw * 1.054, sw = Math.max(.6, cw * .045);
+    const minx = Math.min(...spec.cells.map(c=>c[0])), miny = Math.min(...spec.cells.map(c=>c[1]));
+    const cols = Math.max(...spec.cells.map(c=>c[0])) - minx + 1, rows = Math.max(...spec.cells.map(c=>c[1])) - miny + 1;
+    const pw = cols * (cw - sw) + sw, ph = rows * (ch - sw) + sw;
+    const r = rng(); let sx, sy, z, own;
+    if (r < .62){
+      let c = pick(CLUSTERS); while (rng() > (CLUSTER_WEIGHT[c.id] ?? 1)) c = pick(CLUSTERS);
+      const b = c.box, edge = (rng()*4)|0, t = random(.1, .9), push = random(-.35, .55);
+      sx = edge === 1 ? b[2] + pw*push : edge === 3 ? b[0] - pw*push : b[0] + (b[2]-b[0])*t;
+      sy = edge === 0 ? b[1] - ph*push : edge === 2 ? b[3] + ph*push : b[1] + (b[3]-b[1])*t;
+      z = c.z + (rng() < .5 ? random(100, 180) : -random(100, 280)); own = c.id;
+    } else if (r < .75){
+      const b = HERO.box, edge = (rng()*4)|0, t = random(.05, .95);
+      sx = edge === 1 ? b[2] + pw*random(-.3,.4) : edge === 3 ? b[0] - pw*random(-.3,.4) : b[0] + (b[2]-b[0])*t;
+      sy = edge === 0 ? b[1] - ph*random(-.3,.4) : edge === 2 ? b[3] + ph*random(-.3,.4) : b[1] + (b[3]-b[1])*t;
+      z = -random(120, 340); own = "intro";
+    } else { sx = random(30, 1698); sy = random(30, 1087); z = random(-1100, 260); own = "free"; }
+    const bb = [sx - pw/2, sy - ph/2, sx + pw/2, sy + ph/2], pad = .28 * Math.max(pw, ph);
+    const padded = [bb[0]-pad, bb[1]-pad, bb[2]+pad, bb[3]+pad];
+    if (bb[0] < 6 || bb[1] < 6 || bb[2] > 1722 || bb[3] > 1111) continue;
+    if (labs.some(l => overlaps(padded, l)) || KEEP_CLEAR.some(k => overlaps(padded, k))) continue;
+    if (z > -60 && overlaps(bb, CARD_ZONE)) continue;
+    if (own === "free" && CLUSTERS.some(c => overlaps(bb, c.box))) continue;
+    const roomy = [bb[0]-10, bb[1]-10, bb[2]+10, bb[3]+10];
+    if (groups.some(o => overlapFrac(roomy, boxOf(o)) > MAX_PLANE_OVERLAP)) continue;
+
+    const cells = spec.cells.map(([x, y, f]) => ({
+      x: (x - minx) * (cw - sw) + cw/2 - pw/2, y: -((y - miny) * (ch - sw) + ch/2 - ph/2), w: cw, h: ch, sw, base: f }));
+    const g = makeGroup({ id: "p" + (Math.random()*1e9|0), own, gen: true, cx: sx, cy: sy, w: pw, h: ph }, cells);
+    g.zBase = z;
+    world.add(g.mesh); layoutGroup(g);
+    shuffle([...g.sq]).forEach((s, i) => later(() => { setOn(s, true); setFill(s, s.base); }, i * random(18, 45)));
+    later(() => popOff(g), random(2600, 7000));
+    return;
+  }
+  later(spawnPlane, random(600, 1400));
+}
+function popOff(g){
+  const order = shuffle([...g.sq]);
+  order.forEach((s, i) => later(() => setOn(s, false), i * random(14, 32)));
+  later(() => {
+    disposeGroup(g);
+    groups = groups.filter(x => x !== g); squares = squares.filter(s => s.g !== g);
+    later(spawnPlane, random(150, 1300));
+  }, order.length * 32 + 60);
+}
+function layoutGroup(g){
+  let z;
+  if (g.local){ z = clusters[g.own].def.z * depthK + g.zOff; }
+  else { z = g.zBase * depthK; const p = place(g.cx, g.cy, z); g.mesh.position.set(p.x, p.y, p.z); g.mesh.scale.setScalar(p.k); }
+  const gray = cues(z).gray;
+  g.mat.uniforms.uGray.value = gray;
+  g.lids.forEach(l => l.children[0].material.color.setScalar(gray));
+  if (g.lineMat) g.lineMat.uniforms.uGray.value = gray * .9;
+}
+
+/* intro pop-in for her originals, ambient fill flips, occasional group flicker */
+function introOriginals(){
+  groups.filter(g => !g.gen).forEach(g => g.sq.forEach(s => {
+    const t = random(0, 1500);
+    later(() => { setOn(s, true); g.lids.forEach(l => l.visible = true); }, t);
+    if (s.base) later(() => setFill(s, true), t + random(250, 900));
+  }));
+}
+let ambient;
+function startAmbient(){
+  clearInterval(ambient);
+  ambient = setInterval(() => {
+    if (!fillOn || document.hidden) return;
+    const vis = squares.filter(s => s.on); if (!vis.length) return;
+    const filled = vis.filter(s => s.filled), empty = vis.filter(s => !s.filled);
+    const target = .35, ratio = filled.length / vis.length;
+    if (rng() < .5 + (ratio - target) * 3 && filled.length) setFill(pick(filled), false);
+    else if (empty.length) setFill(pick(empty), true);
+  }, 120);
+}
+function flicker(){
+  const orig = groups.filter(g => !g.gen);
+  if (orig.length && fillOn && !document.hidden){
+    const g = pick(orig), n = (random(1, 3))|0;
+    for (let k = 0; k < n; k++){ later(() => groupOn(g, false), k * 220); later(() => groupOn(g, true), k * 220 + random(70, 140)); }
+  }
+  later(flicker, random(700, 2200));
+}
+
+/* ---------- hover sketch: random partial faces etched in lines ---------- */
+const LN_VS = `attribute float aT; attribute float aStart; attribute float aDur; varying float vT; varying float vStart; varying float vDur;
+  void main(){ vT = aT; vStart = aStart; vDur = aDur; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`;
+const LN_FS = `uniform float uTime; uniform float uGray; varying float vT; varying float vStart; varying float vDur;
+  void main(){ float p = clamp((uTime - vStart) / vDur, 0.0, 1.0); if (vT > p) discard; gl_FragColor = vec4(vec3(uGray), 1.0); }`;
+function buildLines(g){
+  const pos = [], aT = [], aStart = [], aDur = []; let maxEnd = 0;
+  g.sq.forEach(s => {
+    if (!s.on || rng() < .3) return;
+    const L = s.x - s.w/2, R = s.x + s.w/2, T = s.y + s.h/2, B = s.y - s.h/2;
+    const dir = rng() < .28 ? 1 : -1, d = Math.min(s.w, s.h) * random(.55, 1.15) * dir;
+    const C = { tl:[L,T], tr:[R,T], br:[R,B], bl:[L,B] };
+    const FACES = { t:[["tl"],["tr"],["tl","tr"]], r:[["tr"],["br"],["tr","br"]], b:[["br"],["bl"],["br","bl"]], l:[["bl"],["tl"],["bl","tl"]] };
+    const want = new Map();
+    shuffle(["t","r","b","l"]).slice(0, rng() < .6 ? 1 : 2).forEach(f => FACES[f].forEach(e => want.set(e.join(), e)));
+    if (rng() < .18) Object.values(FACES).forEach(f => want.set(f[2].join(), f[2]));
+    const t0 = random(0, .7);
+    shuffle([...want.values()]).forEach((e, k) => {
+      const a = e.length === 1 ? [...C[e[0]], 0] : [...C[e[0]], d], b = e.length === 1 ? [...C[e[0]], d] : [...C[e[1]], d];
+      const flip = rng() < .5, st = t0 + k * random(.05, .16) + random(0, .12), du = random(.28, .6);
+      pos.push(...a, ...b); aT.push(flip ? 1 : 0, flip ? 0 : 1); aStart.push(st, st); aDur.push(du, du);
+      maxEnd = Math.max(maxEnd, st + du);
+    });
+  });
+  if (!pos.length) return;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute("aT", new THREE.Float32BufferAttribute(aT, 1));
+  geo.setAttribute("aStart", new THREE.Float32BufferAttribute(aStart, 1));
+  geo.setAttribute("aDur", new THREE.Float32BufferAttribute(aDur, 1));
+  g.lineMat = new THREE.ShaderMaterial({ vertexShader: LN_VS, fragmentShader: LN_FS, depthWrite: false,
+    uniforms: { uTime: { value: 0 }, uGray: { value: g.mat.uniforms.uGray.value * .9 } } });
+  g.lines = new THREE.LineSegments(geo, g.lineMat); g.lines.frustumCulled = false;
+  g.mesh.add(g.lines); g.lt = 0; g.ldir = 1; g.lmax = maxEnd;
+}
+function killLines(g){ g.mesh.remove(g.lines); g.lines.geometry.dispose(); g.lineMat.dispose(); g.lines = null; g.lineMat = null; }
+function sketch(g, on){
+  if (!!g.sketch === on) return;
+  g.sketch = on;
+  if (on){ if (g.lines) killLines(g); buildLines(g); }
+  else if (g.lines) g.ldir = -1;
+}
+
+/* ---------- hover + focus ---------- */
+let hoverId = null, rayHover = null, labelHover = null;
+function setHover(id){
+  if (id === hoverId) return;
+  const prev = hoverId; hoverId = id;
+  if (prev){ groups.filter(g => g.own === prev || g.own === "~" + prev).forEach(g => sketch(g, false)); clusters[prev] && layoutClusters(); }
+  if (id){ groups.filter(g => g.own === id || g.own === "~" + id).forEach(g => sketch(g, true)); layoutClusters(); }
+  renderer.domElement.style.cursor = rayHover ? "pointer" : "";
+}
+const raycaster = new THREE.Raycaster(), ndc = new THREE.Vector2();
+let pX = -1e4, pY = -1e4, pointerDirty = false, lastMove = -1e9;
+addEventListener("pointermove", e => {
+  pX = (e.clientX - stageX) / fitF; pY = (e.clientY - stageY) / fitF;
+  ndc.set(pX / FW * 2 - 1, -(pY / FH * 2 - 1)); pointerDirty = true; lastMove = performance.now();
+});
+renderer.domElement.addEventListener("click", e => {          // raycast at the click itself, not last frame's hover
+  const x = (e.clientX - stageX) / fitF, y = (e.clientY - stageY) / fitF;
+  raycaster.setFromCamera(new THREE.Vector2(x / FW * 2 - 1, -(y / FH * 2 - 1)), camera);
+  const hit = raycaster.intersectObjects(photoMeshes, false)[0];
+  if (hit) select(hit.object.userData.cluster, hit.object.userData.key);
+});
+const tmpV = new THREE.Vector3();
+function projectPx(v){ tmpV.copy(v).project(camera); return [(tmpV.x + 1) / 2 * FW, (1 - tmpV.y) / 2 * FH]; }
+function proximity(){
+  groups.forEach(g => {
+    if (hoverId && (g.own === hoverId || g.own === "~" + hoverId)) return;
+    let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+    for (const [sx, sy] of [[-1,-1],[1,-1],[1,1],[-1,1]]){
+      const v = new THREE.Vector3(sx * g.w/2, sy * g.h/2, 0); g.mesh.localToWorld(v);
+      const [px, py] = projectPx(v); x0 = Math.min(x0, px); y0 = Math.min(y0, py); x1 = Math.max(x1, px); y1 = Math.max(y1, py);
+    }
+    const m = 26; sketch(g, pX > x0 - m && pX < x1 + m && pY > y0 - m && pY < y1 + m);
+  });
+}
+
+/* ---------- center card (DOM) ---------- */
+const cardEl = document.getElementById("card"), cardPos = document.getElementById("cardPos");
+let slide = 0;
+const tw = id => CARDS[id].tw || 224;
+function fillCard(id, start = 0){
+  const c = CARDS[id], photos = CAROUSEL[id], many = photos.length > 1;
+  slide = start;
+  cardEl.innerHTML = `<div class="ph"><img alt="">
+      ${many ? `<button class="nav prev" aria-label="Previous photo">&lt;</button><button class="nav next" aria-label="Next photo">&gt;</button>
+      <div class="dots">${photos.map((_, i) => `<i data-i="${i}" role="button" aria-label="Photo ${i+1}"></i>`).join("")}</div>` : ""}</div>
+    <div class="txt" style="width:${tw(id)}px"><h1>${c.title}</h1><div><div class="body">${c.body.map(p => `<p>${p}</p>`).join("")}</div>
+    ${id !== "intro" ? '<div class="back">\u2190 back</div>' : ""}</div></div>`;
+  const b = cardEl.querySelector(".back"); if (b) b.onclick = () => select("intro");
+  if (many){
+    cardEl.querySelector(".prev").onclick = e => { e.stopPropagation(); go(-1); };
+    cardEl.querySelector(".next").onclick = e => { e.stopPropagation(); go(1); };
+    cardEl.querySelectorAll(".dots i").forEach(d => d.onclick = e => { e.stopPropagation(); go(+d.dataset.i - slide); });
+  }
+  showSlide(id, false);
+}
+function showSlide(id, animate){
+  const [key, aspect] = CAROUSEL[id][slide], pw = Math.round(CARD_H * aspect);
+  const ph = cardEl.querySelector(".ph"), img = ph.querySelector("img");
+  ph.style.width = pw + "px";
+  cardEl.style.width = (pw + tw(id)) + "px";                       // the card resizes to the photo
+  cardEl.querySelectorAll(".dots i").forEach((d, i) => d.classList.toggle("on", i === slide));
+  if (!animate){ img.src = IMG[key]; return; }
+  img.style.opacity = 0;
+  setTimeout(() => { img.src = IMG[key]; img.style.opacity = 1; }, 140);
+}
+function go(delta){
+  const n = CAROUSEL[active].length; if (n < 2) return;
+  slide = (slide + delta + n) % n; showSlide(active, true);
+}
+function select(id, photoKey){
+  if (id === active && !photoKey) id = "intro";
+  const keys = CAROUSEL[id].map(p => p[0]), want = PHOTO_ALIAS[photoKey] || photoKey, start = Math.max(0, keys.indexOf(want));
+  if (id === active){ slide = start; showSlide(id, true); return; }    // clicking another photo of the open cluster jumps to it
+  active = id;
+  for (const k in clusters) clusters[k].lab.classList.toggle("active", k === id);
+  if (id !== "intro") clusters[id].pulse = performance.now();
+  cardEl.classList.add("out");
+  setTimeout(() => { fillCard(id, start); requestAnimationFrame(() => cardEl.classList.remove("out")); }, 170);
+}
+addEventListener("keydown", e => { if (e.key === "ArrowLeft") go(-1); if (e.key === "ArrowRight") go(1); });
+addEventListener("keydown", e => { if (e.key === "Escape" && active !== "intro") select("intro"); if (e.key === "r") reseed(); });
+const heroAnchor = new THREE.Vector3((HERO.box[0]+HERO.box[2])/2 - CX, -((HERO.box[1]+HERO.box[3])/2 - CY), 0);
+
+/* ---------- build ---------- */
+function buildSquares(){
+  epoch++;
+  groups.forEach(disposeGroup); groups = []; squares = [];
+  rng = mulberry32(SEED);
+  document.getElementById("seed").textContent = String(SEED).padStart(4, "0");
+  addOriginalSquares();
+  groups.forEach(layoutGroup);
+  introOriginals(); startAmbient();
+  for (let i = 0; i < PLANES_LIVE; i++) later(spawnPlane, random(200, 2200));
+  later(flicker, 2400);
+}
+function reseed(){ SEED = (Math.random()*9999)|0; buildSquares(); }
+function relayout(){ layoutClusters(); groups.forEach(layoutGroup); }
+
+/* ---------- frame loop ---------- */
+let rx = 0, ry = 0, last = performance.now();
+function tick(now){
+  const dt = Math.min(.05, (now - last) / 1000); last = now;
+  let tx = 0, ty = 0;
+  if (motionOn){
+    if (now - lastMove < 2500){ ty = (pX / FW - .5) * 9; tx = -(pY / FH - .5) * 6; }
+    else { ty = Math.sin(now * .00023) * 3.2; tx = Math.sin(now * .00017) * 1.6; }
+  }
+  rx += (tx - rx) * .06; ry += (ty - ry) * .06;
+  world.rotation.set(-rx * Math.PI/180, ry * Math.PI/180, 0);
+  world.updateMatrixWorld(true);
+
+  if (pointerDirty){
+    pointerDirty = false;
+    raycaster.setFromCamera(ndc, camera);
+    const hit = raycaster.intersectObjects(photoMeshes, false)[0];
+    rayHover = hit ? hit.object.userData.cluster : null;
+    proximity();
+  }
+  setHover(labelHover || rayHover);
+
+  for (const id in clusters){
+    const c = clusters[id], focus = hoverId === id;
+    const tb = focus ? 0 : c.baseBias, tbr = focus ? 1 : c.baseBright, e = Math.min(1, dt * 6);
+    c.bias += (tb - c.bias) * e; c.bright += (tbr - c.bright) * e;
+    c.photos.forEach(m => { m.material.uniforms.uBias.value = c.bias; m.material.uniforms.uBright.value = c.bright; });
+    const pt = (now - c.pulse) / 300, pulse = pt >= 0 && pt < 1 ? Math.sin(pt * Math.PI) * .035 : 0;
+    c.group.scale.setScalar(c.k * (1 + pulse));
+  }
+  world.updateMatrixWorld(true);
+
+  groups.forEach(g => {
+    if (g.dirty){ g.mesh.geometry.attributes.aOn.needsUpdate = true; g.mesh.geometry.attributes.aFill.needsUpdate = true; g.dirty = false; }
+    if (g.lines){
+      g.lt += g.ldir > 0 ? dt : -dt * (g.lmax / .22);
+      if (g.ldir < 0 && g.lt <= 0) killLines(g); else g.lineMat.uniforms.uTime.value = g.lt;
+    }
+  });
+
+  /* DOM overlay follows the 3D scene */
+  for (const id in clusters){
+    const c = clusters[id], v = c.labAnchor.clone(); c.group.localToWorld(v);
+    const [x, y] = projectPx(v), s = P / (P - v.z) * c.k;
+    c.lab.style.transform = `translate(${x.toFixed(2)}px, ${y.toFixed(2)}px) scale(${s.toFixed(4)})`;
+  }
+  { const v = heroAnchor.clone(); world.localToWorld(v); const [x, y] = projectPx(v), s = P / (P - v.z);
+    cardPos.style.transform = `translate(${x.toFixed(2)}px, ${y.toFixed(2)}px) scale(${s.toFixed(4)})`; }
+
+  renderer.render(scene, camera);
+  requestAnimationFrame(tick);
+}
+
+/* ---------- controls ---------- */
+document.getElementById("depth").oninput = e => { depthK = +e.target.value; relayout(); };
+document.getElementById("blur").onchange = e => { blurOn = e.target.checked; layoutClusters(); };
+document.getElementById("motion").checked = motionOn;
+document.getElementById("motion").onchange = e => { motionOn = e.target.checked; };
+document.getElementById("fill").onchange = e => { fillOn = e.target.checked; if (!fillOn) squares.forEach(s => setFill(s, s.base)); };
+document.getElementById("grid").onchange = e => { gridOn = e.target.checked; room.visible = gridOn; };
+document.getElementById("reseed").onclick = reseed;
+addEventListener("resize", fit);
+
+{ const maxW = Math.max(...Object.keys(CAROUSEL).map(id => Math.max(...CAROUSEL[id].map(p => CARD_H * p[1])) + tw(id)));
+  const cx = (HERO.box[0]+HERO.box[2])/2; CARD_ZONE = [cx - maxW/2 - 24, 335, cx + maxW/2 + 24, 726]; }
+fit(); mkRoom();
+CLUSTERS.forEach(mkCluster);
+fillCard("intro");
+layoutClusters();
+buildSquares();
+requestAnimationFrame(tick);
+}
+</script>
+</body>
+</html>

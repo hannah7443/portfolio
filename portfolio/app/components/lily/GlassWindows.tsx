@@ -3,7 +3,7 @@
 import { LiquidGlass } from "apple-liquid-glass-webgl";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useRef, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, type CSSProperties, type ReactNode } from "react";
 import { useHoverFigTree, type HoverOverlayId } from "../spline/HoverFigTreeContext";
 import {
   DEFAULT_FROST,
@@ -104,11 +104,55 @@ const current = (w: NavWindow, active: HoverOverlayId | null): NavWindow => {
   return changes ? { ...w, ...changes } : w;
 };
 
+/** Opens a pane's hover screen from a mouse entering the pane (its element). */
+type EnterPane = (overlay: HoverOverlayId, pane: HTMLElement) => void;
+
+/**
+ * Hovering a pane opens its screen, which can move the panes: from the about screen (flower
+ * dropped) back to the homepage layout, say. A cursor resting on FIG TREE would then find
+ * PLAYGROUND slid under it and open that screen instead. So the pane the cursor came in on holds
+ * on to the hover for as long as the cursor stays inside the box that pane had when it was
+ * entered, whatever slides under it; once the cursor leaves that box, the pane it's over then
+ * (if any) takes over, and holds on in the same way.
+ */
+function useHoverLatch(activate: (id: HoverOverlayId) => void): EnterPane {
+  const latch = useRef<DOMRect | null>(null);
+  const activateRef = useRef(activate);
+  useEffect(() => {
+    activateRef.current = activate;
+  });
+
+  const enter = useCallback<EnterPane>((overlay, pane) => {
+    if (latch.current) return; // a pane slid under the cursor, which hasn't left the held one
+    latch.current = pane.getBoundingClientRect();
+    activateRef.current(overlay);
+  }, []);
+
+  useEffect(() => {
+    const move = (e: PointerEvent) => {
+      const r = latch.current;
+      if (!r || (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom)) return;
+      latch.current = null;
+      const pane = document
+        .elementsFromPoint(e.clientX, e.clientY)
+        .map((el) => el.closest<HTMLElement>("[data-overlay]"))
+        .find(Boolean);
+      const overlay = pane?.dataset.overlay as HoverOverlayId | undefined;
+      if (pane && overlay) enter(overlay, pane);
+    };
+    window.addEventListener("pointermove", move);
+    return () => window.removeEventListener("pointermove", move);
+  }, [enter]);
+
+  return enter;
+}
+
 export default function GlassWindows({ artboard }: { artboard: Artboard }) {
   const boardRef = useRef<HTMLDivElement | null>(null);
   const windowRefs = useRef<(HTMLElement | null)[]>([]);
   const glassRef = useRef<LiquidGlass | null>(null);
-  const { active } = useHoverFigTree();
+  const { active, activate } = useHoverFigTree();
+  const enterPane = useHoverLatch(activate);
   const windows = NAV_WINDOWS.map((w) => current(w, active));
 
   // Construct on the client after mount; destroy on unmount (safe under StrictMode's double mount).
@@ -161,6 +205,7 @@ export default function GlassWindows({ artboard }: { artboard: Artboard }) {
             key={w.node}
             window={w}
             fullHeight={height}
+            enterPane={enterPane}
             style={{
               // Centre mapped with (sx, sy); size with sx and the window's depth, around that centre.
               left: c.x * artboard.sx - (w.w * k) / 2,
@@ -210,12 +255,14 @@ function GlassWindow({
   window: w,
   style,
   fullHeight,
+  enterPane,
   elementRef,
 }: {
   window: NavWindow;
   style: CSSProperties;
   /** The pane's own height, before `tilt` foreshortens its box (`style.height`). */
   fullHeight: number;
+  enterPane: EnterPane;
   elementRef: (el: HTMLElement | null) => void;
 }) {
   const { activate } = useHoverFigTree();
@@ -231,10 +278,11 @@ function GlassWindow({
       <div
         ref={elementRef}
         data-node={w.node}
+        data-overlay={overlay}
         aria-hidden
         className={`${WINDOW} pointer-events-auto cursor-pointer`}
         style={eased(w, style)}
-        onMouseEnter={() => activate(overlay)}
+        onMouseEnter={(e) => enterPane(overlay, e.currentTarget)}
         onClick={() => (owner.href ? router.push(owner.href) : activate(overlay))}
       />
     );
@@ -317,11 +365,12 @@ function GlassWindow({
       <button
         ref={ownRef}
         data-node={w.node}
+        data-overlay={overlay}
         type="button"
         className={`${WINDOW} ${FOCUS} pointer-events-auto cursor-pointer bg-transparent p-0 text-left`}
         style={paneStyle}
         aria-label={`${w.label} — show ${w.label.toLowerCase()} screen`}
-        onMouseEnter={() => activate(overlay)}
+        onMouseEnter={(e) => enterPane(overlay, e.currentTarget)}
         onFocus={() => activate(overlay)}
         onClick={() => (w.href ? router.push(w.href) : activate(overlay))}
       >

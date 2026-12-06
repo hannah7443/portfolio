@@ -1,9 +1,11 @@
 "use client";
 
 import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { createPortal } from "react-dom";
+import { useRouter } from "next/navigation";
 import { useHoverFigTree } from "../spline/HoverFigTreeContext";
 import type { Artboard } from "./GlassWindows";
-import { useTether, type Tether } from "./HoverCard";
+import { CursorArrow, useTether, type Tether } from "./HoverCard";
 import { ABOUT_TILT_DEG, FLOWER_LEAN } from "./navWindows";
 
 // The ABOUT window's hover screen (also /about's resting screen): Figma "--" (1194:2440). The
@@ -12,6 +14,16 @@ import { ABOUT_TILT_DEG, FLOWER_LEAN } from "./navWindows";
 // intro card with photos and two videos around it, tied to the ABOUT pane by two lines. It tilts
 // back with the camera and the windows (ABOUT_TILT_DEG), top away from the viewer, like the
 // flower seen from up there. Coordinates are Figma px from the group's top-left (36, 65 in the frame).
+
+/**
+ * The "MORE ABOUT ME" cursor pill, styled as the work cards' "VIEW CASE STUDY" (HoverCard) in its
+ * own color. It shows over the photos, the intro card and the ABOUT pane (all of which open
+ * /about), never over the videos.
+ */
+const CURSOR_PLUM = "#5b2a4e";
+const PLEX =
+  'var(--font-ibm-plex-mono), "IBM Plex Mono", ui-monospace, monospace';
+const MORE = "[data-about-more], [data-overlay='about']";
 
 /** The group's content: 1621 wide, down to the gallery photo's bottom (the empty 1246:8 below is dropped). */
 const GROUP = { x: 36, y: 65, w: 1621, h: 550 };
@@ -151,6 +163,40 @@ export function HoverAboutCard({
     if (isActive) setRuns((n) => n + 1);
   }
   const { lines, corners } = useTether(TETHER, isActive, box, runs);
+  const router = useRouter();
+  const toAbout = () => router.push("/about");
+
+  // The pill follows the cursor while the screen is up, shown over MORE but not over a video.
+  const cursor = useRef<HTMLDivElement | null>(null);
+  const [more, setMore] = useState(false);
+  const [wasOpen, setWasOpen] = useState(isActive);
+  if (isActive !== wasOpen) {
+    setWasOpen(isActive);
+    if (!isActive) setMore(false);
+  }
+  useEffect(() => {
+    if (!isActive) return;
+    const move = (e: PointerEvent) => {
+      const c = cursor.current;
+      if (c)
+        c.style.transform = `translate(${e.clientX + 16}px, ${e.clientY + 16}px)`;
+      const t = e.target instanceof Element ? e.target : null;
+      setMore(!!t?.closest(MORE) && !t.closest("[data-about-video]"));
+    };
+    const leave = () => setMore(false);
+    window.addEventListener("pointermove", move);
+    document.documentElement.addEventListener("pointerleave", leave);
+    return () => {
+      window.removeEventListener("pointermove", move);
+      document.documentElement.removeEventListener("pointerleave", leave);
+    };
+  }, [isActive]);
+  // The pill stands in for the cursor, as over the work cards.
+  useEffect(() => {
+    const html = document.documentElement;
+    html.classList.toggle("about-more-cursor", more);
+    return () => html.classList.remove("about-more-cursor");
+  }, [more]);
 
   return (
     <div
@@ -189,10 +235,33 @@ export function HoverAboutCard({
               c={place.c}
               spread={place.spread}
               corners={corners}
+              onOpen={toAbout}
             />
           </div>
         </div>
       )}
+      {/* On the body, so it shows above the glass windows (z-10) too, over the ABOUT pane. */}
+      {typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={cursor}
+            aria-hidden
+            className="pointer-events-none fixed left-0 top-0 z-50 flex items-center gap-2 whitespace-nowrap px-3 py-2 text-white"
+            style={{
+              background: CURSOR_PLUM,
+              fontFamily: PLEX,
+              fontSize: 14,
+              fontWeight: 500,
+              letterSpacing: "0.02em",
+              opacity: more && isActive ? 1 : 0,
+              transition: "opacity 150ms ease",
+            }}
+          >
+            MORE ABOUT ME
+            <CursorArrow />
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }
@@ -237,14 +306,23 @@ function Face({
   c,
   spread,
   corners,
+  onOpen,
 }: {
   playing: boolean;
   c: number;
   spread: number;
   corners: React.ReactNode;
+  /** A click on a photo or the card opens /about. */
+  onOpen: () => void;
 }) {
   return (
-    <div className="absolute inset-0 text-white">
+    // A click on a photo or the card (data-about-more) opens /about; the videos keep theirs.
+    <div
+      className="absolute inset-0 text-white"
+      onClick={(e) => {
+        if ((e.target as Element).closest("[data-about-more]")) onOpen();
+      }}
+    >
       {/* Figma's layer order, less the gallery photo, which overlaps nothing but the chapel. */}
       <Cluster edge={RIGHT_EDGE} c={c} dx={spread}>
         <Photo src="/about-hover/notebook.jpg" style={at(1176, 13, 187, 249)} />
@@ -255,10 +333,7 @@ function Face({
           playing={playing}
           style={at(1206, 246, 337, 226)}
         />
-        <Photo
-          src="/about-belt/3-figma-campus-leader-card.png"
-          style={at(1363, 50, 258, 240)}
-        />
+        <Photo src="/about-belt/figma1.png" style={at(1363, 50, 258, 240)} />
       </Cluster>
       <Cluster edge={LEFT_EDGE} c={c} dx={-spread}>
         <Photo
@@ -283,8 +358,10 @@ function Face({
           transformOrigin: `${CARD.x + CARD.w / 2}px ${CARD.y + CARD.h / 2}px`,
         }}
       >
+        {/* The card's frame takes the hover and the click for the whole card (its contents let them through). */}
         <div
-          className="border border-solid border-white"
+          data-about-more
+          className="pointer-events-auto border border-solid border-white"
           style={at(CARD.x, CARD.y, CARD.w, CARD.h)}
         />
         <Photo
@@ -340,7 +417,8 @@ function Photo({ src, style }: { src: string; style: CSSProperties }) {
     <img
       src={src}
       alt=""
-      className="pointer-events-none max-w-none object-cover"
+      data-about-more
+      className="pointer-events-auto max-w-none object-cover"
       style={style}
     />
   );
@@ -379,7 +457,8 @@ function Video({
   }, [playing]);
 
   return (
-    <div style={style}>
+    // Takes the pointer, so no "MORE ABOUT ME" over it (nor over a photo it covers).
+    <div data-about-video className="pointer-events-auto" style={style}>
       <video
         ref={ref}
         src={src}
@@ -410,7 +489,7 @@ function Video({
   );
 }
 
-function SpeakerIcon({ muted }: { muted: boolean }) {
+export function SpeakerIcon({ muted }: { muted: boolean }) {
   return (
     <svg
       width={18}

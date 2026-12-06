@@ -16,16 +16,8 @@
   font-display: swap;
 }
 
-/* Redaction 50 (MCKL, SIL Open Font License 1.1 — see
-   public/fonts/Redaction-50-LICENSE.txt). Only the italic is used, for the
-   fig tree case study's title. */
-@font-face {
-  font-family: "Redaction 50";
-  src: url("/fonts/redaction-50-latin-400-italic.woff2") format("woff2");
-  font-weight: 400;
-  font-style: italic;
-  font-display: swap;
-}
+/* Redaction 50 italic is loaded (and preloaded) by next/font in app/layout.tsx,
+   as --font-redaction. */
 
 :root {
   --background: #faf6ec;
@@ -33,7 +25,7 @@
   --font-red-hat-mono: "Red Hat Mono", monospace;
   --font-karla: "Karla", sans-serif;
   --font-ibm-plex-mono: "IBM Plex Mono", monospace;
-  --font-redaction-50: "Redaction 50", Georgia, serif;
+  --font-redaction-50: var(--font-redaction), Georgia, serif;
 }
 
 @theme inline {
@@ -195,6 +187,26 @@ html:has([data-page="contact"]) body {
   animation: about-card-in 1.1s cubic-bezier(0.65, 0, 0.35, 1) both;
 }
 
+/* The About page's carousel arrows (app/components/about/AboutDepth.tsx): Geist Sans Light 40px,
+   no background, a soft shadow for legibility on any photo; in the photo's bottom corners. */
+.about-nav {
+  position: absolute;
+  bottom: 0;
+  display: flex;
+  padding: 14px 14px;
+  border: none;
+  background: none;
+  color: #fff;
+  filter: drop-shadow(0 0 4px rgba(0, 0, 0, 0.7));
+  opacity: 0.85;
+  cursor: pointer;
+}
+.about-nav:hover,
+.about-nav:focus-visible {
+  opacity: 1;
+  outline: none;
+}
+
 /* The radio card's sound waves (HoverRadioCard): each bar swells and shrinks about its middle,
    the timing offset bar to bar so a wave runs along them. */
 @keyframes radio-wave {
@@ -207,7 +219,8 @@ html:has([data-page="contact"]) body {
   }
 }
 .radio-wave {
-  animation: radio-wave var(--wave-duration, 1.1s) ease-in-out var(--wave-delay, 0s) infinite;
+  animation: radio-wave var(--wave-duration, 1.1s) ease-in-out
+    var(--wave-delay, 0s) infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -219,4 +232,10 @@ html:has([data-page="contact"]) body {
     animation: none;
     transform: rotateX(var(--about-tilt));
   }
+}
+
+/* The about hover screen's "MORE ABOUT ME" pill stands in for the cursor (HoverAboutCard). */
+html.about-more-cursor,
+html.about-more-cursor * {
+  cursor: none !important;
 }

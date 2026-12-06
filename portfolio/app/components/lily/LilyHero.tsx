@@ -5,7 +5,7 @@ import type { HoverOverlayId } from "../spline/HoverFigTreeContext";
 import HomeLilyClient from "./HomeLilyClient";
 
 /** The hover screen each of the flower's pages rests on. */
-const RESTING: Record<string, HoverOverlayId> = { "/about": "about", "/contact": "contact" };
+const RESTING: Record<string, HoverOverlayId> = { "/contact": "contact" };
 
 /** The flower hero for (lily)/layout.tsx, resting on the current path's screen. */
 export default function LilyHero() {
