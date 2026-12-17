@@ -1,0 +1,1048 @@
+import * as THREE from "three";
+import { PANEL_COMMON, PANEL_VERT } from "../../lib/shaders/flowerPanels/panelCommon";
+import { NOISE_PERM } from "../../lib/shared/random";
+import { COLORS, isAnther, isHeadPart, isPetal, isStemOrLeaf, isStemPart } from "./lily";
+
+// PIXELS over the flower (steps 2 and 2b of the flower effects). The passes, all through `render()`:
+//
+// 1. Capture: the effect's meshes (the whole lily by default, or just the head) are on
+//    EFFECT_LAYER; a camera with the main camera's pose and lens, cropped to their on-screen bounds,
+//    sees only that layer and draws them in one pass into a target with two colour attachments
+//    (base colour + part ID; view-space normal + base brightness) and a depth texture. The shaders
+//    are the archived panel capture's (app/_archive/flower-panels/capture.ts), per mesh rather than
+//    merged so the bloom rig can move the parts every frame.
+// 2. The scene as usual, with the effect's meshes drawn invisibly (no colour, no depth): they still
+//    cast their shadows, as in the plain render.
+// 3. Only with `levelsStrength` above 0: every few frames, the shade of every visible cell into a
+//    small target, read back for the darkest and brightest; smoothed, they set a contrast stretch.
+// 4. One quad over the captured bounds: square cells on one screen-pixel grid anchored to the
+//    head's projected centre (the top of the stem, which the rig keeps still). Each cell is shaded
+//    once at its centre: lighting only darkens (base brightness × shadow from the normal), an edge
+//    where depth jumps, then snapped to six uneven steps weighted toward light. `mono` shows the
+//    step as grey; `parts` indexes each part's own shadow → highlight ramp with it. Outside the
+//    silhouette: nothing.
+
+/** The layer the capture camera sees. */
+export const EFFECT_LAYER = 1;
+
+export type HeadPixelsView = "final" | "colour" | "normals" | "depth";
+export type EffectTarget = "head" | "all";
+
+export type ColourMode = "mono" | "parts";
+/** Which effect draws the flower. Every one uses the same capture, cell grid, light and tones. */
+export type EffectKind = "pixels" | "dither";
+export const EFFECT_KINDS: EffectKind[] = ["pixels", "dither"];
+
+/**
+ * DITHER's tiles: 4×4 dot patterns, bit (y * 4 + x) set where the dot is on. One per ladder step,
+ * dark to light; with `partPatterns`, each part has its own family.
+ */
+const tile = (on: (x: number, y: number) => boolean) => {
+  let m = 0;
+  for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) if (on(x, y)) m |= 1 << (y * 4 + x);
+  return m;
+};
+const mod4 = (n: number) => ((n % 4) + 4) % 4;
+export const DITHER_TILES = {
+  empty: tile(() => false),
+  "sparse dots": tile((x, y) => x === 1 && y === 1),
+  dots: tile((x, y) => (x === 0 && y === 0) || (x === 2 && y === 2)),
+  "grid dots": tile((x, y) => x % 2 === 0 && y % 2 === 0),
+  "diagonal lines": tile((x, y) => mod4(x - y) === 0),
+  "anti-diagonal lines": tile((x, y) => mod4(x + y) === 3),
+  crosshatch: tile((x, y) => mod4(x - y) === 0 || mod4(x + y) === 3),
+  "thick diagonal lines": tile((x, y) => mod4(x - y) < 2),
+  "dense checker": tile((x, y) => (x + y) % 2 === 0),
+  "vertical lines": tile((x) => x % 4 === 0),
+  "dense vertical": tile((x) => x % 2 === 0),
+  "horizontal lines": tile((_x, y) => y % 4 === 0),
+  "inverse dots": tile((x, y) => !(x % 2 === 1 && y % 2 === 1)),
+  solid: tile(() => true),
+} as const;
+export type DitherTile = keyof typeof DITHER_TILES;
+export const DITHER_TILE_NAMES = Object.keys(DITHER_TILES) as DitherTile[];
+
+/** `partPatterns`: each part's family, dark to light (stamens draw solid steps instead). */
+const PART_FAMILIES: Record<"petal" | "stem" | "leaf", number[]> = {
+  // Dots, then checks.
+  petal: [DITHER_TILES.empty, DITHER_TILES["sparse dots"], DITHER_TILES.dots, DITHER_TILES["grid dots"], DITHER_TILES["dense checker"], DITHER_TILES.solid],
+  // Vertical lines, thickening.
+  stem: [
+    DITHER_TILES.empty,
+    tile((x, y) => x === 0 && y % 2 === 0),
+    DITHER_TILES["vertical lines"],
+    DITHER_TILES["dense vertical"],
+    tile((x) => x % 4 !== 3),
+    DITHER_TILES.solid,
+  ],
+  // Diagonal lines, thickening.
+  leaf: [
+    DITHER_TILES.empty,
+    tile((x, y) => mod4(x - y) === 0 && y % 2 === 0),
+    DITHER_TILES["diagonal lines"],
+    tile((x, y) => mod4(x - y) % 2 === 0),
+    tile((x, y) => mod4(x - y) !== 1),
+    DITHER_TILES.solid,
+  ],
+};
+
+/** DITHER's look, kept separately for each colour mode. */
+export type DitherLook = {
+  /** One dot of a pattern tile, CSS px (3–6; a tile is 4×4 dots). On the anchored grid, so the tiles don't swim; separate from the cell size. */
+  ditherScale: number;
+  /** How many patterns the tone is split into (3–6): fewer means fewer, more clearly different patterns. */
+  patternSteps: number;
+  /** The tone curve before the tiles: shades at or below the black point are empty, at or above the white point solid, contrast about the middle. */
+  ditherBlackPoint: number;
+  ditherWhitePoint: number;
+  ditherContrast: number;
+  /** The tiles for each pattern count, dark to light (the set for `patternSteps` is used). */
+  tiles: Record<number, DitherTile[]>;
+  /** Tone per dither dot instead of per cell: finer form and edges, smoother gradients. */
+  fine: boolean;
+  /** Stamens drawn solid, in their stepped tone (as PIXELS draws them), instead of patterned. */
+  solidStamens: boolean;
+  /** An ordered (4×4 Bayer) dither of the curved tone, snapped to `patternSteps` levels, instead of the tiles. */
+  bayer: boolean;
+  /** How far a slow noise drifts the tone (0 = still): breaks up the specks on flat faces. */
+  thresholdDrift: number;
+  /** With `bayer`, the archived panel's own shading: base brightness from this floor (0 = the full albedo, so the green stem and leaves are dark) … 1. */
+  albedoFloor: number;
+  /** With `bayer`: farther surfaces darker, up to this much (the archived panel's depth darkening). */
+  depthDarken: number;
+};
+
+/** DITHER: each cell's tone, through its own curve, picks a 4×4 tile of dots in its part's highlight colour on its ground. */
+export type DitherParams = {
+  /** The look for each colour mode (the one showing is used). */
+  look: Record<ColourMode, DitherLook>;
+  /** Each part its own family (petals dots/checks, stem vertical lines, leaves diagonal lines, stamens solid steps). */
+  partPatterns: boolean;
+  /** `parts`: what's behind the pattern, the part's shadow colour or black: for the flower (petals, stamens) and for the stem and leaves. (Mono is always white on black.) */
+  ditherGround: "shadow" | "black";
+  greenGround: "shadow" | "black";
+};
+export type RampId = "petal" | "green" | "stalk" | "tip";
+/** A part's colours at the darkest and lightest step, "#rrggbb" (sRGB). */
+export type Ramp = { shadow: string; highlight: string };
+
+export type HeadPixelsParams = {
+  /** Cell size, CSS px. */
+  cellSize: number;
+  /** The effect's light, degrees: azimuth round the stem (0 = toward +z, the homepage camera's side), elevation above level. */
+  lightAzimuth: number;
+  lightElevation: number;
+  /** How dark a face turned fully away from the light gets (0 = no shading, 1 = black). Lighting only darkens. */
+  shadowStrength: number;
+  /** How much the base colour's brightness sets a face's tone (1 = white petals light, stem and leaves darker). `mono` only: in `parts` the ramps carry the colour. */
+  albedoWeight: number;
+  /** `mono`: the darkest a part's base colour can make it (brightness maps to floor … 1), so dark parts keep their shading. */
+  albedoFloor: number;
+  /** `mono`: the tone band (0–1) each stamen part's shading is fitted into, darkest to lightest: dark stalks, lighter tips. */
+  stalkDark: number;
+  stalkLight: number;
+  tipDark: number;
+  tipLight: number;
+  /** `mono`: grows each stamen tip by this many cells (0 or 1), so the tips read as dots. */
+  tipGrow: number;
+  /** `mono`: how much the stalks shade by depth (lighter toward the tips, darker down in the throat) as well as by the light. */
+  stalkDepthShade: number;
+  /** `mono`: taken off flower cells just outside each (grown) tip, a dark ring that makes the dot read. */
+  tipHalo: number;
+  /** `mono`: taken off flower cells beside a stamen stalk, outlining it (−1 … 1; below 0 lightens them, a light rim round dark stalks). */
+  stamenHalo: number;
+  /** The per-frame darkest → brightest stretch, blended in (0 = off). */
+  levelsStrength: number;
+  /** Before the steps: a gain, and contrast about mid-grey. */
+  exposure: number;
+  contrast: number;
+  /** Compresses the top of the range, so only the most directly lit faces reach the top step (0 = off). */
+  highlightRolloff: number;
+  /** The six steps' values (0–1), darkest first: grey in `mono`, the place along each ramp in `parts`. */
+  steps: number[];
+  /** Depth step (scene units) between a cell and its right or lower neighbour that counts as an edge, and how far an edge shifts the cell's tone (−1 … 1). */
+  edgeThreshold: number;
+  edgeAmount: number;
+  colourMode: ColourMode;
+  ramps: Record<RampId, Ramp>;
+  /** How far the petals' shadow leans toward the stem's green (0 neutral grey … 1 soft green-grey); sets `ramps.petal.shadow` in the lab. */
+  petalShadowTint: number;
+  effect: EffectKind;
+  dither: DitherParams;
+  target: EffectTarget;
+  view: HeadPixelsView;
+};
+
+/** "#rrggbb" ↔ sRGB 0–1. */
+const hexToRgb = (hex: string): [number, number, number] => {
+  const n = parseInt(hex.replace("#", ""), 16);
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+};
+const rgbToHex = (c: number[]) => "#" + c.map((v) => Math.round(Math.min(1, Math.max(0, v)) * 255).toString(16).padStart(2, "0")).join("");
+/** "#rrggbb" ↔ HSL (0–1 each), for the lab's lightness sliders. */
+export const hexToHsl = (hex: string): [number, number, number] => {
+  const [r, g, b] = hexToRgb(hex);
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  const d = max - min;
+  if (d === 0) return [0, 0, l];
+  const s = d / (1 - Math.abs(2 * l - 1));
+  const h = max === r ? ((g - b) / d + 6) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return [h / 6, s, l];
+};
+export const hslToHex = (h: number, s: number, l: number) => {
+  const k = (n: number) => (n + h * 12) % 12;
+  const a = s * Math.min(l, 1 - l);
+  const f = (n: number) => l - a * Math.max(-1, Math.min(k(n) - 3, 9 - k(n), 1));
+  return rgbToHex([f(0), f(8), f(4)]);
+};
+/** The same colour at another lightness. */
+export const withLightness = (hex: string, l: number) => {
+  const [h, s] = hexToHsl(hex);
+  return hslToHex(h, s, l);
+};
+/** The stem's hue: the petal shadow's tint and the green ramp both use it. */
+const STEM_HUE = hexToHsl(COLORS.stem)[0];
+/** The petal shadow: a grey at lightness `l`, tinted toward the stem's green by `tint` (0 neutral … 1 a soft green-grey). */
+export const petalShadow = (tint: number, l: number) => hslToHex(STEM_HUE, 0.3 * tint, l);
+
+/** A ramp from a model colour: shadow = the colour darkened, highlight = the colour lifted toward white. */
+const rampFrom = (hex: string, dark = 0.45, lift = 0.3): Ramp => {
+  const c = hexToRgb(hex);
+  return { shadow: rgbToHex(c.map((v) => v * dark)), highlight: rgbToHex(c.map((v) => v + (1 - v) * lift)) };
+};
+
+export const HEAD_PIXELS_DEFAULTS: HeadPixelsParams = {
+  cellSize: 12,
+  lightAzimuth: 45,
+  lightElevation: 35,
+  shadowStrength: 0.6,
+  albedoWeight: 1,
+  albedoFloor: 0.5,
+  stalkDark: 0,
+  stalkLight: 0.22,
+  tipDark: 0.34,
+  tipLight: 0.5,
+  tipGrow: 0,
+  stalkDepthShade: 1.5,
+  tipHalo: 0,
+  stamenHalo: -0.3,
+  levelsStrength: 0,
+  exposure: 1,
+  contrast: 1,
+  highlightRolloff: 0,
+  steps: [0.08, 0.3, 0.55, 0.75, 0.9, 1],
+  edgeThreshold: 12,
+  edgeAmount: -0.25,
+  colourMode: "mono",
+  // From the model's own colours (lily.ts COLORS: lily.glb carries none, they come from the Spline scene),
+  // in a value hierarchy: petals brightest, stamens in the middle (tips the brightest point there),
+  // stem and leaves darkest.
+  ramps: {
+    // White, and in shadow a pale grey with a faint lean toward the stem's green.
+    petal: { shadow: petalShadow(0.3, 0.75), highlight: "#ffffff" },
+    // The stem's hue: deep green (15% lightness) to mid green (40%), never as light as the petal shadow.
+    green: { shadow: hslToHex(STEM_HUE, 0.35, 0.15), highlight: hslToHex(STEM_HUE, 0.35, 0.4) },
+    // A little darker than the plain ramp.
+    stalk: rampFrom(COLORS.filament, 0.35, 0.12),
+    tip: rampFrom(COLORS.anther),
+  },
+  petalShadowTint: 0.3,
+  effect: "pixels",
+  dither: {
+    look: {
+      // After dither-prev.png (the archived panel's dither): a fine 2 px ordered dither of the panel's own
+      // shading (full albedo, farther = darker), so lit petals go solid, shadows and the green parts
+      // fall to checker, deep faces to black; stamens solid.
+      mono: {
+        ditherScale: 2,
+        patternSteps: 3,
+        ditherBlackPoint: 0,
+        ditherWhitePoint: 0.88,
+        ditherContrast: 1.2,
+        tiles: {
+          3: ["empty", "dense checker", "solid"],
+          4: ["empty", "grid dots", "inverse dots", "solid"],
+          5: ["empty", "sparse dots", "dense checker", "inverse dots", "solid"],
+          6: ["empty", "sparse dots", "grid dots", "dense checker", "inverse dots", "solid"],
+        },
+        fine: true,
+        solidStamens: true,
+        bayer: true,
+        thresholdDrift: 0.2,
+        albedoFloor: 0.45,
+        depthDarken: 0.6,
+      },
+      parts: {
+        ditherScale: 4,
+        patternSteps: 4,
+        ditherBlackPoint: 0.3,
+        ditherWhitePoint: 0.8,
+        ditherContrast: 1.2,
+        tiles: {
+          3: ["empty", "grid dots", "solid"],
+          4: ["empty", "grid dots", "thick diagonal lines", "solid"],
+          5: ["empty", "sparse dots", "grid dots", "thick diagonal lines", "solid"],
+          6: ["empty", "sparse dots", "diagonal lines", "crosshatch", "dense checker", "solid"],
+        },
+        fine: false,
+        solidStamens: false,
+        bayer: false,
+        thresholdDrift: 0,
+        albedoFloor: 0,
+        depthDarken: 0,
+      },
+    },
+    partPatterns: false,
+    ditherGround: "shadow",
+    greenGround: "black",
+  },
+  target: "all",
+  view: "final",
+};
+
+// --- Capture shaders (from the archived panel capture) ---------------------------------------------
+
+const CAPTURE_VERT = /* glsl */ `
+precision highp float;
+uniform mat4 modelViewMatrix;
+uniform mat4 projectionMatrix;
+uniform mat3 normalMatrix;
+in vec3 position;
+in vec3 normal;
+out vec3 vNView;
+void main() {
+  vNView = normalize(normalMatrix * normal);
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+const CAPTURE_FRAG = /* glsl */ `
+precision highp float;
+uniform vec3 uAlbedo; // linear
+uniform float uPart;  // PART_* id
+in vec3 vNView;
+layout(location = 0) out vec4 gColor;
+layout(location = 1) out vec4 gNormal;
+
+vec3 toSRGB(vec3 c) {
+  return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+}
+
+void main() {
+  // Flat-shaded boxes: one normal per face, so a face is one value.
+  vec3 albedo = toSRGB(uAlbedo);
+  // The base colour (what the parts ramps tint by) and the part.
+  gColor = vec4(albedo, (uPart + 0.5) / 8.0);
+  gNormal = vec4(normalize(vNView) * 0.5 + 0.5, dot(albedo, vec3(0.299, 0.587, 0.114)));
+}
+`;
+
+// --- The effect --------------------------------------------------------------------------------------
+
+/** The part IDs stored in the capture (colour alpha = (id + 0.5) / 8). */
+const PART = { petal: 0, stalk: 1, tip: 2, stem: 3, leaf: 4 } as const;
+
+const EFFECT_FRAG = /* glsl */ `
+${PANEL_COMMON}
+uniform vec4 uCapRect;   // the capture, CSS px: x, y, w, h
+uniform vec4 uRect;      // this quad, CSS px
+uniform vec2 uAnchor;    // the grid's origin, CSS px
+uniform float uCellPx;
+uniform int uView;       // 0 final, 1 colour, 2 normals, 3 depth
+uniform float uShadowStrength;
+uniform float uAlbedoWeight;
+uniform float uAlbedoFloor;
+uniform vec2 uStalkBand;
+uniform vec2 uTipBand;
+uniform int uTipGrow;
+uniform float uTipHalo;
+uniform vec2 uStalkDepth;      // the stalks' nearest and farthest distance from the camera
+uniform float uStalkDepthShade;
+uniform float uStamenHalo;
+uniform float uLevelsStrength;
+uniform vec2 uRange;     // the stretch: darkest, brightest shade
+uniform float uExposure;
+uniform float uContrast;
+uniform float uRolloff;
+uniform float uSteps[6];
+uniform int uColourMode; // 0 mono, 1 parts
+uniform vec3 uRampShadow[4];    // sRGB: petal, green (stem + leaves), stalk, tip
+uniform vec3 uRampHighlight[4];
+uniform vec3 uPetalBase;        // sRGB: the petal colour at full bloom (the rig tints the bud toward the stem's)
+uniform vec3 uGreenBase;        // sRGB: the stem colour
+#ifdef EFFECT_DITHER
+uniform float uDitherPx;
+uniform float uThresholdDrift;
+uniform vec3 uDitherCurve;    // black point, white point, contrast
+uniform int uTiles[6];        // the active set's tiles, dark to light (4×4 bits)
+uniform int uPatternSteps;    // how many of them
+uniform int uSolidStamens;
+uniform int uBayer;
+uniform float uDitherAlbedoFloor;
+uniform float uDepthDarkenD;
+/** The archived panel's shading (for the Bayer look): light × full albedo (from a floor) × farther-is-darker. */
+float bayerShade(vec2 c) {
+  vec4 nt = texture(uNormal, cap(c));
+  vec3 N = normalize(nt.xyz * 2.0 - 1.0);
+  float light = mix(1.0, max(dot(N, uLightDir), 0.0), uShadowStrength);
+  float albedo = uColourMode == 0 ? mix(uDitherAlbedoFloor, 1.0, nt.a) : 1.0;
+  return light * albedo * mix(1.0, 1.0 - uDepthDarkenD, depth01(c));
+}
+const float BAYER4[16] = float[16](0., 8., 2., 10., 12., 4., 14., 6., 3., 11., 1., 9., 15., 7., 13., 5.);
+uniform int uPartPatterns;
+uniform int uPartTiles[18];   // petal, stem, leaf families, 6 each
+uniform int uDitherGround;    // flower parts: 0 shadow colour, 1 black
+uniform int uGreenGround;     // stem and leaves
+#endif
+uniform vec2 uStatsOrigin; // STATS: the first cell, and every uStatsStride-th one after it
+uniform float uStatsStride;
+uniform vec2 uStatsGrid;
+
+vec2 toCapture(vec2 px) { return (px - uCapRect.xy) / uCapRect.zw; }
+vec2 cellCapture(vec2 cell) { return toCapture(uAnchor + (cell + 0.5) * uCellPx); }
+
+/** Distance from the camera, scene units. */
+float linDepth(vec2 c) {
+  float z = rawDepth(c) * 2.0 - 1.0;
+  return 2.0 * uCamNear * uCamFar / (uCamFar + uCamNear - z * (uCamFar - uCamNear));
+}
+
+int partAt(vec2 c) { return int(texture(uColor, cap(c)).a * 8.0); }
+
+/**
+ * Lighting only darkens: base brightness × shadow from the normal. In parts mode the ramps carry
+ * each part's colour, so the base brightness stays out of it (every part uses its whole ramp).
+ */
+float shadeAt(vec2 c) {
+  vec4 nt = texture(uNormal, cap(c));
+  vec3 N = normalize(nt.xyz * 2.0 - 1.0);
+  float lambert = max(dot(N, uLightDir), 0.0);
+  float albedo = uColourMode == 0 ? mix(1.0, mix(uAlbedoFloor, 1.0, nt.a), uAlbedoWeight) : 1.0;
+  return albedo * mix(1.0, lambert, uShadowStrength);
+}
+
+/** The light alone (0 facing away … 1 facing it), for fitting into a band. */
+float lightAt(vec2 c) {
+  vec3 N = normalize(texture(uNormal, cap(c)).xyz * 2.0 - 1.0);
+  return max(dot(N, uLightDir), 0.0);
+}
+
+const vec2 SIDES[4] = vec2[4](vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0));
+/** The cells one step outside a tip grown by one cell (two steps away, diagonals included). */
+const vec2 RING[8] = vec2[8](vec2(2.0, 0.0), vec2(-2.0, 0.0), vec2(0.0, 2.0), vec2(0.0, -2.0), vec2(1.0, 1.0), vec2(-1.0, 1.0), vec2(1.0, -1.0), vec2(-1.0, -1.0));
+
+/** Above the knee, eases toward the top, so only the most directly lit faces get there. */
+float rolloff(float v) {
+  const float knee = 0.5;
+  if (v <= knee || uRolloff <= 0.0) return v;
+  float t = (v - knee) / (1.0 - knee);
+  return knee + (1.0 - knee) * pow(t, 1.0 + 3.0 * uRolloff);
+}
+
+void main() {
+#ifdef STATS
+  // One texel per (sampled) cell: its shade, alpha 1 where the cell has flower under it.
+  vec2 cell = uStatsOrigin + floor(vUv * uStatsGrid) * uStatsStride;
+  vec2 c = cellCapture(cell);
+  fragColor = isBg(c) ? vec4(0.0) : vec4(shadeAt(c), 0.0, 0.0, 1.0);
+#else
+  vec2 px = uRect.xy + vUv * uRect.zw;
+  if (uView != 0) {
+    // The raw buffers, per pixel, inside the silhouette.
+    vec2 c = toCapture(px);
+    if (isBg(c)) discard;
+    if (uView == 1) fragColor = vec4(texture(uColor, cap(c)).rgb, 1.0);
+    else if (uView == 2) fragColor = vec4(texture(uNormal, cap(c)).rgb, 1.0);
+    else fragColor = vec4(vec3(1.0 - depth01(c)), 1.0);
+    return;
+  }
+  // Square cells from the anchor; each takes the face under its centre, or nothing.
+  vec2 cell = floor((px - uAnchor) / uCellPx);
+  vec2 c = cellCapture(cell);
+  bool bg = isBg(c);
+  int part = bg ? -1 : partAt(c);
+  // Mono: a cell beside a stamen tip (and not itself a stamen) shows that tip, so tips read as dots.
+  if (uColourMode == 0 && uTipGrow > 0 && part != ${PART.stalk} && part != ${PART.tip}) {
+    for (int i = 0; i < 4; i++) {
+      vec2 cn = cellCapture(cell + SIDES[i]);
+      if (!isBg(cn) && partAt(cn) == ${PART.tip} && (bg || linDepth(cn) <= linDepth(c) + uEdgeThreshold * 4.0)) {
+        c = cn;
+        part = ${PART.tip};
+        bg = false;
+        break;
+      }
+    }
+  }
+  if (bg) discard;
+  bool stamen = part == ${PART.stalk} || part == ${PART.tip};
+
+  float v = shadeAt(c);
+  // The optional per-frame stretch, then exposure and contrast.
+  v = mix(v, (v - uRange.x) / max(uRange.y - uRange.x, 1e-3), uLevelsStrength);
+  v = (v * uExposure - 0.5) * uContrast + 0.5;
+  // Depth edges: a step to the right or lower neighbour (flower on both sides) shifts the tone.
+  float d0 = linDepth(c);
+  vec2 cr = cellCapture(cell + vec2(1.0, 0.0));
+  vec2 cd = cellCapture(cell + vec2(0.0, 1.0));
+  bool edge = (!isBg(cr) && abs(linDepth(cr) - d0) > uEdgeThreshold) || (!isBg(cd) && abs(linDepth(cd) - d0) > uEdgeThreshold);
+  // (Mono fits the stamens' tone itself below, so edges leave them alone there.)
+  if (edge && (uColourMode == 1 || !stamen)) v += uEdgeAmount;
+  if (uColourMode == 0) {
+    if (stamen) {
+      // Mono: each stamen part's own light, fitted into its band (dark stalks, mid-grey tips), so
+      // it keeps several steps of shading.
+      vec2 band = part == ${PART.stalk} ? uStalkBand : uTipBand;
+      float t = lightAt(c);
+      if (part == ${PART.stalk}) {
+        float near = 1.0 - clamp((linDepth(c) - uStalkDepth.x) / max(uStalkDepth.y - uStalkDepth.x, 1e-3), 0.0, 1.0);
+        t = mix(t, near, uStalkDepthShade);
+      }
+      v = mix(band.x, band.y, t);
+    } else {
+      // Outline the stalks: the flower cells beside one shift the other way.
+      bool beside = false;
+      for (int i = 0; i < 4; i++) {
+        vec2 cn = cellCapture(cell + SIDES[i]);
+        beside = beside || (!isBg(cn) && partAt(cn) == ${PART.stalk});
+      }
+      if (beside) v -= uStamenHalo;
+      // Ring the tips: flower cells just outside a tip (past its growth) darken.
+      bool ringed = false;
+      for (int i = 0; i < 8; i++) {
+        if (uTipGrow == 0 && i >= 4) break;
+        vec2 o = uTipGrow == 0 ? SIDES[i] : RING[i];
+        vec2 cn = cellCapture(cell + o);
+        ringed = ringed || (!isBg(cn) && partAt(cn) == ${PART.tip});
+      }
+      if (ringed) v -= uTipHalo;
+    }
+  }
+  // Quantize last: six even bins of the shade, each shown at its step's value.
+  int bin = int(min(5.0, floor(rolloff(clamp(v, 0.0, 1.0)) * 6.0)));
+  float tone = uSteps[bin];
+
+  // The part's two ends: black and white in mono; its ramp in parts.
+  vec3 lo = vec3(0.0);
+  vec3 hi = vec3(1.0);
+  if (uColourMode == 1) {
+    int ramp = part == ${PART.petal} ? 0 : part == ${PART.stalk} ? 2 : part == ${PART.tip} ? 3 : 1;
+    lo = uRampShadow[ramp];
+    hi = uRampHighlight[ramp];
+    if (ramp == 0) {
+      // The rig tints the bud's petals toward the stem: blend toward the green ramp as far as it has.
+      vec3 axis = uGreenBase - uPetalBase;
+      float g = clamp(dot(texture(uColor, cap(c)).rgb - uPetalBase, axis) / max(dot(axis, axis), 1e-4), 0.0, 1.0);
+      lo = mix(lo, uRampShadow[1], g);
+      hi = mix(hi, uRampHighlight[1], g);
+    }
+  }
+#ifdef EFFECT_DITHER
+  // The shade through DITHER's own curve (empty below the black point, solid above the white),
+  // then one of six tiles. Dots on the anchored grid, so the tiles stay put on screen.
+  vec2 dot = floor((px - uAnchor) / uDitherPx);
+  float dv = (uBayer == 1 ? bayerShade(c) + (edge && !stamen ? uEdgeAmount : 0.0) : v) + uThresholdDrift * noise3(vec3(dot * 0.12, uTime * 0.2 + uSeed)); // patches ~6–8 dots across
+  float t = clamp((dv - uDitherCurve.x) / max(uDitherCurve.y - uDitherCurve.x, 1e-3), 0.0, 1.0);
+  t = clamp((t - 0.5) * uDitherCurve.z + 0.5, 0.0, 1.0);
+  float n = float(uPatternSteps);
+  int stepN = int(min(n - 1.0, floor(t * n)));
+  int mask = uTiles[stepN];
+  bool green = part == ${PART.stem} || part == ${PART.leaf};
+  vec3 ground = (green ? uGreenGround : uDitherGround) == 1 ? vec3(0.0) : lo;
+  if (stamen && (uSolidStamens == 1 || uPartPatterns == 1)) {
+    // Stamens: solid steps, as PIXELS draws them.
+    fragColor = vec4(mix(lo, hi, tone), 1.0);
+    return;
+  }
+  if (uPartPatterns == 1) {
+    int family = part == ${PART.petal} ? 0 : part == ${PART.leaf} ? 2 : 1;
+    // The families have six; fewer steps take evenly spaced ones (always empty first, solid last).
+    int f6 = int(floor(float(stepN) * 5.0 / max(n - 1.0, 1.0) + 0.5));
+    mask = uPartTiles[family * 6 + f6];
+  }
+  ivec2 q = ivec2(mod(dot, 4.0));
+  bool on = ((mask >> (q.y * 4 + q.x)) & 1) == 1;
+  // Or the archived ordered dither: the curved tone against the 4×4 Bayer threshold.
+  // Snapped to patternSteps levels first (0, ¼, ½, ¾, 1 at 5), so areas read as solid, checker or
+  // clear patterns rather than every density in between.
+  float tq = floor(t * (n - 1.0) + 0.5) / (n - 1.0);
+  if (uBayer == 1 && uPartPatterns == 0) on = tq > (BAYER4[q.y * 4 + q.x] + 0.5) / 16.0;
+  fragColor = vec4(on ? hi : ground, 1.0);
+#else
+  fragColor = vec4(mix(lo, hi, tone), 1.0);
+#endif
+#endif
+}
+`;
+
+/** Pixels of padding round the projected bounds, so edge cells find their centres inside the capture. */
+const PAD = 4;
+const MAX_SIZE = 4096;
+/** The range readback: at most this many cells a side (sampled more sparsely past it), every few frames. */
+const STATS_MAX = 128;
+const STATS_EVERY = 3;
+/** How far the smoothed range moves toward each new reading (0–1). */
+const RANGE_EASE = 0.25;
+
+/** Which part a mesh is, for the capture's part ID. */
+function partOf(mesh: THREE.Object3D): number {
+  if (isPetal(mesh)) return PART.petal;
+  if (isAnther(mesh)) return PART.tip;
+  if (isHeadPart(mesh)) return PART.stalk; // the rest of the head: the stamen stalks
+  if (isStemPart(mesh)) return PART.stem;
+  if (isStemOrLeaf(mesh)) return PART.leaf;
+  return PART.petal;
+}
+
+/** A material's base colour (lit share + emissive share, as lily.ts splits each hex), linear. */
+const baseColour = (m: THREE.Material, into: THREE.Color) => {
+  const s = m as THREE.MeshStandardMaterial;
+  return into.copy(s.color).add(s.emissive ?? new THREE.Color(0));
+};
+
+export class HeadPixels {
+  params: HeadPixelsParams = { ...HEAD_PIXELS_DEFAULTS };
+
+  private readonly target: THREE.WebGLRenderTarget;
+  private readonly statsTarget = new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false });
+  private statsPixels = new Uint8Array(4);
+  private frame = 0;
+  /** The smoothed shade range (null until the first reading). */
+  private range: { lo: number; hi: number } | null = null;
+  private readonly capCam = new THREE.PerspectiveCamera();
+  private readonly captureMats = new Map<THREE.Material, THREE.RawShaderMaterial>();
+  /** Draws nothing, but still casts shadows (shadow maps don't use the mesh's colour or depth writes). */
+  private readonly hidden = new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false });
+  private readonly overlay = new THREE.Scene();
+  private readonly overlayCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  private readonly quad: THREE.Mesh<THREE.PlaneGeometry, THREE.RawShaderMaterial>;
+  /** One material per effect (a #define each), all on the same uniforms. */
+  private readonly effectMaterials = new Map<EffectKind, THREE.RawShaderMaterial>();
+  private effectMaterial: THREE.RawShaderMaterial;
+  private readonly uniforms: Record<string, THREE.IUniform>;
+  private readonly perm = new THREE.DataTexture(NOISE_PERM, 256, 1, THREE.RedFormat, THREE.UnsignedByteType);
+  private readonly clock = performance.now();
+  private readonly statsMaterial: THREE.RawShaderMaterial;
+  private readonly members: { mesh: THREE.Mesh; part: number }[] = [];
+  private readonly saved: (THREE.Material | THREE.Material[])[] = [];
+  private readonly anchor = new THREE.Vector3();
+  private readonly box = new THREE.Box3();
+  private readonly v = new THREE.Vector3();
+  private readonly light = new THREE.Vector3();
+  private readonly colour = new THREE.Color();
+  private memberTarget: EffectTarget | null = null;
+
+  constructor(private readonly root: THREE.Object3D) {
+    this.target = new THREE.WebGLRenderTarget(1, 1, { count: 2, type: THREE.UnsignedByteType, depthBuffer: true });
+    for (const t of this.target.textures) {
+      t.generateMipmaps = false;
+      t.minFilter = THREE.NearestFilter;
+      t.magFilter = THREE.NearestFilter;
+    }
+    this.target.depthTexture = new THREE.DepthTexture(1, 1, THREE.UnsignedIntType);
+    this.target.depthTexture.minFilter = THREE.NearestFilter;
+    this.target.depthTexture.magFilter = THREE.NearestFilter;
+    this.capCam.layers.set(EFFECT_LAYER);
+
+    // The grid's anchor: the top of the stem, which the bloom rig scales the head about, so it stays
+    // put as the flower opens.
+    const stem = new THREE.Box3();
+    root.updateMatrixWorld(true);
+    root.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (mesh.isMesh && isStemPart(mesh) && !isHeadPart(mesh)) stem.expandByObject(mesh);
+    });
+    if (!stem.isEmpty()) this.anchor.set((stem.min.x + stem.max.x) / 2, stem.max.y, (stem.min.z + stem.max.z) / 2);
+
+    this.perm.minFilter = this.perm.magFilter = THREE.NearestFilter;
+    this.perm.needsUpdate = true;
+
+    // One set of uniforms for every effect and the range readback.
+    const uniforms = {
+      uPerm: { value: this.perm },
+      uTime: { value: 0 },
+      uSeed: { value: 0 },
+      uDitherPx: { value: 3 },
+      uThresholdDrift: { value: 0 },
+      uDitherCurve: { value: new THREE.Vector3(0.3, 0.8, 1.2) },
+      uTiles: { value: new Array<number>(6).fill(0) },
+      uPartPatterns: { value: 0 },
+      uPartTiles: { value: [...PART_FAMILIES.petal, ...PART_FAMILIES.stem, ...PART_FAMILIES.leaf] },
+      uDitherGround: { value: 0 },
+      uGreenGround: { value: 1 },
+      uPatternSteps: { value: 4 },
+      uSolidStamens: { value: 0 },
+      uBayer: { value: 0 },
+      uDitherAlbedoFloor: { value: 0 },
+      uDepthDarkenD: { value: 0 },
+      uColor: { value: this.target.textures[0] },
+      uNormal: { value: this.target.textures[1] },
+      uDepth: { value: this.target.depthTexture },
+      uRect: { value: new THREE.Vector4() },
+      uCapRect: { value: new THREE.Vector4() },
+      uViewport: { value: new THREE.Vector2(1, 1) },
+      uAnchor: { value: new THREE.Vector2() },
+      uCellPx: { value: 12 },
+      uView: { value: 0 },
+      uZ: { value: 0 },
+      uTilt: { value: new THREE.Vector4(0, 0, 0.5, 0.5) },
+      uPersp: { value: 0 },
+      uLightDir: { value: new THREE.Vector3(0, 0, 1) },
+      uAmbient: { value: 0 }, // unused (PANEL_COMMON declares it)
+      uShadowStrength: { value: 0.6 },
+      uLevelsStrength: { value: 0 },
+      uSteps: { value: [...HEAD_PIXELS_DEFAULTS.steps] },
+      uColourMode: { value: 0 },
+      uRampShadow: { value: Array.from({ length: 4 }, () => new THREE.Vector3()) },
+      uRampHighlight: { value: Array.from({ length: 4 }, () => new THREE.Vector3()) },
+      uPetalBase: { value: new THREE.Vector3(...hexToRgb(COLORS.petal)) },
+      uGreenBase: { value: new THREE.Vector3(...hexToRgb(COLORS.stem)) },
+      uAlbedoWeight: { value: 0.3 },
+      uAlbedoFloor: { value: 0.5 },
+      uStalkBand: { value: new THREE.Vector2() },
+      uTipBand: { value: new THREE.Vector2() },
+      uTipGrow: { value: 1 },
+      uTipHalo: { value: 0 },
+      uStalkDepth: { value: new THREE.Vector2(0, 1) },
+      uStalkDepthShade: { value: 0.5 },
+      uStamenHalo: { value: 0.35 },
+      uRange: { value: new THREE.Vector2(0, 1) },
+      uExposure: { value: 1 },
+      uContrast: { value: 1 },
+      uRolloff: { value: 0.5 },
+      uEdgeThreshold: { value: 12 },
+      uEdgeAmount: { value: -0.25 },
+      uStatsOrigin: { value: new THREE.Vector2() },
+      uStatsStride: { value: 1 },
+      uStatsGrid: { value: new THREE.Vector2(1, 1) },
+      uDepthDarken: { value: 0 },
+      uNear: { value: 0 },
+      uFar: { value: 1 },
+      uLevels: { value: 6 }, // unused (PANEL_COMMON declares it)
+      uCamNear: { value: 1 },
+      uCamFar: { value: 2 },
+    };
+    this.uniforms = uniforms;
+    const material = this.effectFor("pixels");
+    this.statsMaterial = new THREE.RawShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: PANEL_VERT,
+      fragmentShader: EFFECT_FRAG,
+      defines: { STATS: "" },
+      depthTest: false,
+      depthWrite: false,
+      uniforms,
+    });
+    this.effectMaterial = material;
+    this.quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
+    this.quad.frustumCulled = false;
+    this.overlay.add(this.quad);
+  }
+
+  /** The effect's material, compiled on first use. */
+  private effectFor(kind: EffectKind) {
+    let m = this.effectMaterials.get(kind);
+    if (!m) {
+      m = new THREE.RawShaderMaterial({
+        glslVersion: THREE.GLSL3,
+        vertexShader: PANEL_VERT,
+        fragmentShader: EFFECT_FRAG,
+        defines: kind === "pixels" ? {} : { [`EFFECT_${kind.toUpperCase()}`]: "" },
+        transparent: true,
+        depthTest: false,
+        depthWrite: false,
+        uniforms: this.uniforms,
+      });
+      this.effectMaterials.set(kind, m);
+    }
+    return m;
+  }
+
+  setParams(params: Partial<HeadPixelsParams>) {
+    this.params = { ...this.params, ...params };
+  }
+
+  /** Puts the effect's meshes (and only them) on EFFECT_LAYER. */
+  private syncMembers() {
+    if (this.memberTarget === this.params.target) return;
+    this.memberTarget = this.params.target;
+    this.members.length = 0;
+    this.root.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      // Markers are hidden placeholders (castShadow false, visible false); never members.
+      const isMember = mesh.visible && mesh.castShadow && (this.params.target === "all" || isHeadPart(mesh));
+      if (!isMember) {
+        mesh.layers.disable(EFFECT_LAYER);
+        return;
+      }
+      mesh.layers.enable(EFFECT_LAYER);
+      this.members.push({ mesh, part: partOf(mesh) });
+    });
+  }
+
+  private captureMaterial(source: THREE.Material, part: number) {
+    let m = this.captureMats.get(source);
+    if (!m) {
+      m = new THREE.RawShaderMaterial({
+        glslVersion: THREE.GLSL3,
+        vertexShader: CAPTURE_VERT,
+        fragmentShader: CAPTURE_FRAG,
+        uniforms: {
+          uAlbedo: { value: new THREE.Color() },
+          uPart: { value: part },
+        },
+      });
+      this.captureMats.set(source, m);
+    }
+    // Read every frame: the bloom rig tints the petals.
+    baseColour(source, m.uniforms.uAlbedo.value);
+    m.uniforms.uPart.value = part;
+    return m;
+  }
+
+  /** The stalks' nearest and farthest distance from `cam` (along its view), into `out`. */
+  private stalkDepth(cam: THREE.Camera, out: THREE.Vector2) {
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (const { mesh, part } of this.members) {
+      if (part !== PART.stalk) continue;
+      if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+      const { min, max } = mesh.geometry.boundingBox!;
+      for (let i = 0; i < 8; i++) {
+        this.v.set(i & 1 ? max.x : min.x, i & 2 ? max.y : min.y, i & 4 ? max.z : min.z);
+        const d = -this.v.applyMatrix4(mesh.matrixWorld).applyMatrix4(cam.matrixWorldInverse).z;
+        lo = Math.min(lo, d);
+        hi = Math.max(hi, d);
+      }
+    }
+    if (Number.isFinite(lo)) out.set(lo, hi);
+  }
+
+  /** The members' bounds on screen through `cam`, CSS px (null if off screen). */
+  private screenBounds(cam: THREE.Camera, size: { width: number; height: number }) {
+    this.box.makeEmpty();
+    for (const { mesh } of this.members) {
+      let shown = true;
+      for (let p: THREE.Object3D | null = mesh; p; p = p.parent) if (!p.visible) shown = false;
+      if (shown) this.box.expandByObject(mesh);
+    }
+    if (this.box.isEmpty()) return null;
+    const { min, max } = this.box;
+    let x0 = Infinity;
+    let y0 = Infinity;
+    let x1 = -Infinity;
+    let y1 = -Infinity;
+    for (let i = 0; i < 8; i++) {
+      this.v.set(i & 1 ? max.x : min.x, i & 2 ? max.y : min.y, i & 4 ? max.z : min.z).project(cam);
+      const px = ((this.v.x + 1) / 2) * size.width;
+      const py = ((1 - this.v.y) / 2) * size.height;
+      x0 = Math.min(x0, px);
+      y0 = Math.min(y0, py);
+      x1 = Math.max(x1, px);
+      y1 = Math.max(y1, py);
+    }
+    x0 = Math.max(0, Math.floor(x0 - PAD));
+    y0 = Math.max(0, Math.floor(y0 - PAD));
+    x1 = Math.min(size.width, Math.ceil(x1 + PAD));
+    y1 = Math.min(size.height, Math.ceil(y1 + PAD));
+    if (x1 - x0 < 2 || y1 - y0 < 2) return null;
+    return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+  }
+
+  /**
+   * The darkest and brightest raw shade among the visible cells: every cell's shade into a small
+   * target (one texel a cell, sparser past STATS_MAX), read back. Eased toward each reading.
+   */
+  private updateRange(renderer: THREE.WebGLRenderer, rect: { x: number; y: number; w: number; h: number }, ax: number, ay: number, cell: number) {
+    const c0 = Math.floor((rect.x - ax) / cell);
+    const r0 = Math.floor((rect.y - ay) / cell);
+    const cols = Math.floor((rect.x + rect.w - ax) / cell) - c0 + 1;
+    const rows = Math.floor((rect.y + rect.h - ay) / cell) - r0 + 1;
+    const stride = Math.max(1, Math.ceil(Math.max(cols, rows) / STATS_MAX));
+    const gw = Math.ceil(cols / stride);
+    const gh = Math.ceil(rows / stride);
+    if (this.statsTarget.width !== gw || this.statsTarget.height !== gh) this.statsTarget.setSize(gw, gh);
+    if (this.statsPixels.length !== gw * gh * 4) this.statsPixels = new Uint8Array(gw * gh * 4);
+    const u = this.statsMaterial.uniforms;
+    u.uStatsOrigin.value.set(c0, r0);
+    u.uStatsStride.value = stride;
+    u.uStatsGrid.value.set(gw, gh);
+    // The quad fills the stats target: its own "viewport" is the grid.
+    const rectWas = u.uRect.value.clone();
+    const viewportWas = u.uViewport.value.clone();
+    u.uRect.value.set(0, 0, gw, gh);
+    u.uViewport.value.set(gw, gh);
+    this.quad.material = this.statsMaterial;
+    renderer.setRenderTarget(this.statsTarget);
+    renderer.render(this.overlay, this.overlayCam);
+    renderer.readRenderTargetPixels(this.statsTarget, 0, 0, gw, gh, this.statsPixels);
+    renderer.setRenderTarget(null);
+    this.quad.material = this.effectMaterial;
+    u.uRect.value.copy(rectWas);
+    u.uViewport.value.copy(viewportWas);
+
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (let i = 0; i < this.statsPixels.length; i += 4) {
+      if (this.statsPixels[i + 3] < 128) continue;
+      const s = this.statsPixels[i] / 255;
+      lo = Math.min(lo, s);
+      hi = Math.max(hi, s);
+    }
+    if (!Number.isFinite(lo)) return;
+    if (!this.range) this.range = { lo, hi };
+    else {
+      this.range.lo += (lo - this.range.lo) * RANGE_EASE;
+      this.range.hi += (hi - this.range.hi) * RANGE_EASE;
+    }
+  }
+
+  /** Renders the frame: capture, the scene with the members invisible, then the effect on top. */
+  render(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera, size: { width: number; height: number }) {
+    this.syncMembers();
+    scene.updateMatrixWorld();
+    camera.updateMatrixWorld();
+    const rect = this.screenBounds(camera, size);
+    if (!rect) {
+      renderer.render(scene, camera);
+      return;
+    }
+    const p = this.params;
+
+    // 1. Capture: same pose and lens, cropped to the bounds, near/far hugging the members.
+    const cam = this.capCam;
+    cam.fov = camera.fov;
+    cam.zoom = camera.zoom;
+    cam.aspect = camera.aspect;
+    camera.matrixWorld.decompose(cam.position, cam.quaternion, cam.scale);
+    const sphere = this.box.getBoundingSphere(new THREE.Sphere());
+    const dist = cam.position.distanceTo(sphere.center);
+    cam.near = Math.max(1, dist - sphere.radius * 1.05);
+    cam.far = dist + sphere.radius * 1.05;
+    cam.setViewOffset(size.width, size.height, rect.x, rect.y, rect.w, rect.h);
+    cam.updateMatrixWorld(true);
+    const dpr = renderer.getPixelRatio();
+    const w = Math.max(1, Math.min(MAX_SIZE, Math.round(rect.w * dpr)));
+    const h = Math.max(1, Math.min(MAX_SIZE, Math.round(rect.h * dpr)));
+    if (this.target.width !== w || this.target.height !== h) this.target.setSize(w, h);
+
+    this.saved.length = 0;
+    for (const { mesh, part } of this.members) {
+      this.saved.push(mesh.material);
+      mesh.material = this.captureMaterial(Array.isArray(mesh.material) ? mesh.material[0] : mesh.material, part);
+    }
+    const shadowAuto = renderer.shadowMap.autoUpdate;
+    renderer.shadowMap.autoUpdate = false; // the capture needs no shadow pass
+    const clearColor = renderer.getClearColor(this.colour);
+    const clearAlpha = renderer.getClearAlpha();
+    renderer.setRenderTarget(this.target);
+    renderer.setClearColor(0x000000, 0);
+    renderer.clear(true, true, false);
+    renderer.render(scene, cam);
+    renderer.setRenderTarget(null);
+    renderer.setClearColor(clearColor, clearAlpha);
+    renderer.shadowMap.autoUpdate = shadowAuto;
+
+    // 2. The scene, with the members drawn invisibly (their shadows stay).
+    for (const { mesh } of this.members) mesh.material = this.hidden;
+    renderer.render(scene, camera);
+    this.members.forEach(({ mesh }, i) => (mesh.material = this.saved[i]));
+
+    // The effect's uniforms (shared with the range readback).
+    this.v.copy(this.anchor).project(camera);
+    const ax = ((this.v.x + 1) / 2) * size.width;
+    const ay = ((1 - this.v.y) / 2) * size.height;
+    this.effectMaterial = this.effectFor(p.effect);
+    this.quad.material = this.effectMaterial;
+    const dither = p.effect === "dither";
+    const look = p.dither.look[p.colourMode];
+    const ditherPx = THREE.MathUtils.clamp(look.ditherScale, 1, 12);
+    // The tone's grid: the cells, or with DITHER's `fine`, the dither dots.
+    const cell = dither && look.fine ? ditherPx : Math.max(1, p.cellSize);
+    const u = this.quad.material.uniforms;
+    u.uTime.value = (performance.now() - this.clock) / 1000;
+    const d = p.dither;
+    u.uDitherPx.value = ditherPx;
+    u.uThresholdDrift.value = look.thresholdDrift;
+    u.uDitherCurve.value.set(look.ditherBlackPoint, look.ditherWhitePoint, look.ditherContrast);
+    const steps = THREE.MathUtils.clamp(Math.round(look.patternSteps), 3, 6);
+    u.uPatternSteps.value = steps;
+    (look.tiles[steps] ?? []).forEach((name, i) => (u.uTiles.value[i] = DITHER_TILES[name] ?? 0));
+    u.uSolidStamens.value = look.solidStamens ? 1 : 0;
+    u.uBayer.value = look.bayer ? 1 : 0;
+    u.uDitherAlbedoFloor.value = look.albedoFloor;
+    u.uDepthDarkenD.value = look.depthDarken;
+    u.uPartPatterns.value = d.partPatterns ? 1 : 0;
+    u.uDitherGround.value = d.ditherGround === "black" ? 1 : 0;
+    u.uGreenGround.value = d.greenGround === "black" ? 1 : 0;
+    // One quad over the bounds, grown by a cell so edge cells aren't cut off.
+    u.uRect.value.set(rect.x - cell, rect.y - cell, rect.w + 2 * cell, rect.h + 2 * cell);
+    u.uCapRect.value.set(rect.x, rect.y, rect.w, rect.h);
+    u.uViewport.value.set(size.width, size.height);
+    u.uAnchor.value.set(ax, ay);
+    u.uCellPx.value = cell;
+    u.uView.value = ["final", "colour", "normals", "depth"].indexOf(p.view);
+    u.uShadowStrength.value = p.shadowStrength;
+    u.uLevelsStrength.value = p.levelsStrength;
+    p.steps.forEach((v, i) => (u.uSteps.value[i] = v));
+    u.uColourMode.value = p.colourMode === "parts" ? 1 : 0;
+    (["petal", "green", "stalk", "tip"] as const).forEach((id, i) => {
+      u.uRampShadow.value[i].set(...hexToRgb(p.ramps[id].shadow));
+      u.uRampHighlight.value[i].set(...hexToRgb(p.ramps[id].highlight));
+    });
+    u.uAlbedoWeight.value = p.albedoWeight;
+    u.uAlbedoFloor.value = p.albedoFloor;
+    u.uStalkBand.value.set(p.stalkDark, p.stalkLight);
+    u.uTipBand.value.set(p.tipDark, p.tipLight);
+    u.uTipGrow.value = Math.round(p.tipGrow);
+    u.uTipHalo.value = p.tipHalo;
+    u.uStalkDepthShade.value = p.stalkDepthShade;
+    this.stalkDepth(camera, u.uStalkDepth.value);
+    u.uStamenHalo.value = p.stamenHalo;
+    u.uExposure.value = p.exposure;
+    u.uContrast.value = p.contrast;
+    u.uRolloff.value = p.highlightRolloff;
+    u.uEdgeThreshold.value = p.edgeThreshold;
+    u.uEdgeAmount.value = p.edgeAmount;
+    u.uCamNear.value = cam.near;
+    u.uCamFar.value = cam.far;
+    // The light in world space (azimuth round y from +z, elevation up), into view space as the normals are.
+    const az = THREE.MathUtils.degToRad(p.lightAzimuth);
+    const el = THREE.MathUtils.degToRad(p.lightElevation);
+    this.light.set(Math.cos(el) * Math.sin(az), Math.sin(el), Math.cos(el) * Math.cos(az)).transformDirection(camera.matrixWorldInverse);
+    u.uLightDir.value.copy(this.light);
+
+    // 3. The range, every few frames, only when the stretch is in use.
+    if (p.levelsStrength > 0) {
+      if (!this.range || this.frame++ % STATS_EVERY === 0) this.updateRange(renderer, rect, ax, ay, cell);
+      if (this.range) u.uRange.value.set(this.range.lo, this.range.hi);
+    } else this.range = null;
+
+    // 4. The effect.
+    const autoClear = renderer.autoClear;
+    renderer.autoClear = false;
+    renderer.render(this.overlay, this.overlayCam);
+    renderer.autoClear = autoClear;
+  }
+
+  /** Takes the members off the effect layer and frees the GPU resources. */
+  dispose() {
+    for (const { mesh } of this.members) mesh.layers.disable(EFFECT_LAYER);
+    this.members.length = 0;
+    // React's dev hot reload can reuse a disposed instance: make the next render rebuild the members
+    // (and the GPU resources, which three recreates on use).
+    this.memberTarget = null;
+    this.range = null;
+    this.target.depthTexture?.dispose();
+    this.target.dispose();
+    this.statsTarget.dispose();
+    for (const m of this.captureMats.values()) m.dispose();
+    this.hidden.dispose();
+    this.quad.geometry.dispose();
+    for (const m of this.effectMaterials.values()) m.dispose();
+    this.perm.dispose();
+    this.statsMaterial.dispose();
+  }
+}

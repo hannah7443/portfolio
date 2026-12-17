@@ -12,6 +12,8 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Parked work, kept for reference (see app/_archive/*/README.md).
+    "app/_archive/**",
   ]),
 ]);
 

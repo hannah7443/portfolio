@@ -56,7 +56,7 @@ export const GLASS = {
  * window's short side. A straight conversion (22 / short side) came out
  * visibly sharper than Figma's soft blob, so it's scaled up by eye.
  */
-const FROST_MATCH = 2;
+export const FROST_MATCH = 2;
 
 /**
  * Pulls every window toward the middle of the flower so they cover more of

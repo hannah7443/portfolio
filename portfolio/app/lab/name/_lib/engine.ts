@@ -1,3 +1,4 @@
+import { publishNameState } from "../../../lib/shared/nameState";
 import { STYLES, styleFor } from "./renderers";
 import { LOOP_SECONDS, phaseAt, planLoop, slotAt, type LoopPlan, type PhaseName } from "./timeline";
 import type { Letter, Rect, RenderInfo, Slot, StyleId, StyleParams } from "./types";
@@ -225,12 +226,23 @@ export class NameEngine {
     // in: those keep to real time, so a busy page (the flower loading) can't slow them down.
     const entering = this.entrance && this.time < this.letters.length * ENTRANCE_STEP;
     this.time += entering ? dt : Math.min(dt, 0.1);
+    this.publish();
+  }
+
+  /** Tells the flower panels where the name is (lib/shared/nameState.ts); a no-op unless something changed. */
+  private publish() {
+    const forcedStyle = this.forced && this.forced !== "rest" && this.forced !== "still" ? this.forced : null;
+    publishNameState({
+      phase: forcedStyle ? "unified" : this.phase,
+      unifiedStyle: forcedStyle ?? (this.phase === "unified" ? this.plan().unifiedStyle : null),
+    });
   }
 
   resize(width: number, height: number, dpr: number) {
     this.size = { width, height };
     this.params.dpr = dpr;
     this.layout = layout(this.words, width, height, this.fit);
+    publishNameState({ cellCss: this.layout.cell / dpr });
   }
 
   draw(ctx: CanvasRenderingContext2D) {

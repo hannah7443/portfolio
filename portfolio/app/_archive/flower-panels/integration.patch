@@ -1,0 +1,217 @@
+diff --git a/portfolio/app/components/lily/FlowerThree.tsx b/portfolio/app/components/lily/FlowerThree.tsx
+index e9b3124..8bcc2fa 100644
+--- a/portfolio/app/components/lily/FlowerThree.tsx
++++ b/portfolio/app/components/lily/FlowerThree.tsx
+@@ -23,7 +23,11 @@ import {
+ } from "../spline/HoverPlayground";
+ import { PlaygroundVideoOverlay } from "../spline/PlaygroundVideoOverlay";
+ import { HoverAboutClickCatcher, HoverAboutLinks } from "../spline/HoverAbout";
+-import { isAnther, isPetal, isStemPart, MODEL_URL, prepareLily } from "./lily";
++import { isAnther, isHeadPart, isPetal, isStemPart, MODEL_URL, prepareLily } from "./lily";
++import { FEATURE_FLOWER_PANELS } from "../../lib/featureFlags";
++import { FlowerBridge } from "./flower/bridge";
++import type { FlowerPanelsEngine } from "./flower/engine";
++import FlowerPanels from "./flower/FlowerPanels";
+ import { HoverFigTreeCard } from "./HoverFigTreeCard";
+ import { HoverRadioCard } from "./HoverRadioCard";
+ import { HoverAboutCard } from "./HoverAboutCard";
+@@ -336,12 +340,46 @@ function antherCentroid(scene: THREE.Object3D, cam: THREE.Camera, width: number,
+   return n ? { x: x / n, y: y / n } : null;
+ }
+ 
++/**
++ * Feeds the flower panels (flower/FlowerPanels) the live camera, and while they show the head,
++ * hides the head in this render: its meshes swap to a material that draws nothing, so the stem and
++ * leaves render exactly as before, still shadowed by the head.
++ */
++function PanelsBridge({ bridge, hideHead }: { bridge: FlowerBridge; hideHead: boolean }) {
++  const camera = useThree((s) => s.camera);
++  useEffect(() => {
++    bridge.setCamera(camera as THREE.PerspectiveCamera);
++  }, [bridge, camera]);
++  useEffect(() => {
++    if (!hideHead) return;
++    const hidden = new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false });
++    const swapped = new Map<THREE.Mesh, THREE.Material | THREE.Material[]>();
++    const apply = () =>
++      bridge.scene?.traverse((o) => {
++        const mesh = o as THREE.Mesh;
++        if (!mesh.isMesh || !isHeadPart(mesh) || swapped.has(mesh)) return;
++        swapped.set(mesh, mesh.material);
++        mesh.material = hidden;
++      });
++    apply();
++    const off = bridge.subscribe(apply);
++    return () => {
++      off();
++      for (const [mesh, material] of swapped) mesh.material = material;
++      hidden.dispose();
++    };
++  }, [bridge, hideHead]);
++  return null;
++}
++
+ function Lily({
+   onArtboard,
+   onOverheadShift,
++  bridge,
+ }: {
+   onArtboard: (a: Artboard) => void;
+   onOverheadShift: (s: Shift) => void;
++  bridge: FlowerBridge;
+ }) {
+   const gltf = useLoader(GLTFLoader, MODEL_URL);
+   const scene = useMemo(() => {
+@@ -349,6 +387,9 @@ function Lily({
+     return gltf.scene;
+   }, [gltf]);
+   const size = useThree((s) => s.size);
++  useEffect(() => {
++    bridge.setScene(scene);
++  }, [bridge, scene]);
+ 
+   // Map the Figma frame onto the page: project the petals and stamen tips at the default
+   // camera angle, take the scale from the petals' width and the position from the tips.
+@@ -436,6 +477,10 @@ export default function FlowerThree({
+   revealed?: boolean;
+   /** The hover screen showing while no other is (see HoverFigTreeProvider). */
+   restingOverlay?: HoverOverlayId | null;
++  /** Show the head as the shader panels (flower/FlowerPanels) instead of the glass windows. Default: the feature flag. */
++  panels?: boolean;
++  /** /lab/flower: receives the panels' engine to drive its controls. */
++  onPanelsEngine?: (engine: FlowerPanelsEngine | null) => void;
+ }) {
+   return (
+     <HoverFigTreeProvider resting={restingOverlay}>
+@@ -448,10 +493,14 @@ function FlowerStage({
+   background,
+   onReady,
+   revealed = true,
++  panels = FEATURE_FLOWER_PANELS,
++  onPanelsEngine,
+ }: {
+   background?: ReactNode;
+   onReady?: () => void;
+   revealed?: boolean;
++  panels?: boolean;
++  onPanelsEngine?: (engine: FlowerPanelsEngine | null) => void;
+ }) {
+   const { active } = useHoverFigTree();
+   const container = useRef<HTMLDivElement | null>(null);
+@@ -461,6 +510,15 @@ function FlowerStage({
+   const onOverheadShift = useCallback((s: Shift) => setOverheadShift(s), []);
+   const overhead = active === "about";
+   const stemCanvas = useRef<HTMLCanvasElement | null>(null);
++  const [bridge] = useState(() => {
++    const b = new FlowerBridge();
++    b.baselineCamera = (aspect) => baselineCamera(aspect);
++    return b;
++  });
++  // The panels take the place of the glass windows on the resting view. The hover screens (about,
++  // fig tree, radio, playground, contact) were laid out around the glass windows, so while one is
++  // up the glass windows and the plain head come back.
++  const showPanels = panels && active === null;
+   const [stemClip, setStemClip] = useState<string | null>(null);
+   // While a case-study card is up, the flower, its glass and the stem layer all slide aside
+   // together (right for the fig tree, left for radio). Moving the three layers by the same screen offset keeps the glass lined up with
+@@ -492,7 +550,7 @@ function FlowerStage({
+       setStemClip(`inset(${r.top - c.top}px ${c.right - r.right}px ${c.bottom - r.bottom}px ${r.left - c.left}px)`);
+     });
+     return () => cancelAnimationFrame(raf);
+-  }, [artboard]);
++  }, [artboard, showPanels]);
+ 
+   return (
+     <>
+@@ -531,9 +589,10 @@ function FlowerStage({
+           <Sun />
+           <CameraFollow container={container} overhead={overhead} overheadShift={overheadShift} />
+           <RenderThenRefreshGlass />
++          <PanelsBridge bridge={bridge} hideHead={showPanels && artboard !== null} />
+           <StemInFrontPass canvas={stemCanvas} />
+           <Suspense fallback={null}>
+-            <Lily onArtboard={onArtboard} onOverheadShift={onOverheadShift} />
++            <Lily onArtboard={onArtboard} onOverheadShift={onOverheadShift} bridge={bridge} />
+           </Suspense>
+         </Canvas>
+ 
+@@ -544,7 +603,7 @@ function FlowerStage({
+         {/* z-10 here too, so the windows keep their place in the stack (see GlassWindows).
+           inert until revealed, so the invisible windows can't be hovered, clicked or tabbed to. */}
+         <div className={`pointer-events-none absolute inset-0 z-10 ${NO_FADE_IF_REDUCED}`} style={reveal} inert={!revealed}>
+-          {artboard && <GlassWindows artboard={artboard} />}
++          {artboard && (showPanels ? <FlowerPanels artboard={artboard} bridge={bridge} onEngine={onPanelsEngine} /> : <GlassWindows artboard={artboard} />)}
+         </div>
+         {/* Above the glass (z-10), clipped to the stem-in-front window; hidden until measured. */}
+         <canvas
+@@ -552,7 +611,7 @@ function FlowerStage({
+           aria-hidden
+           className={`pointer-events-none absolute inset-0 z-[11] h-full w-full ${NO_FADE_IF_REDUCED}`}
+           // Off on the about screen: its window (with ABOUT) hides there.
+-          style={{ ...reveal, clipPath: (!overhead && stemClip) || "inset(100%)" }}
++          style={{ ...reveal, clipPath: (!overhead && !showPanels && stemClip) || "inset(100%)" }}
+         />
+         <HoverFigTreeCard />
+         <HoverRadioCard />
+diff --git a/portfolio/app/lab/flower/FlowerLabClient.tsx b/portfolio/app/lab/flower/FlowerLabClient.tsx
+index 02741f5..5a4edd7 100644
+--- a/portfolio/app/lab/flower/FlowerLabClient.tsx
++++ b/portfolio/app/lab/flower/FlowerLabClient.tsx
+@@ -1,10 +1,19 @@
+ "use client";
+ 
+ import dynamic from "next/dynamic";
++import { useState } from "react";
++import type { FlowerPanelsEngine } from "../../components/lily/flower/engine";
++import FlowerLabPanel from "./FlowerLabPanel";
+ 
+ // WebGL can't run during SSR, so the three.js scene loads client-only (ssr: false has to live in a Client Component).
+ const FlowerThree = dynamic(() => import("../../components/lily/FlowerThree"), { ssr: false });
+ 
+ export default function FlowerLabClient() {
+-  return <FlowerThree />;
++  const [engine, setEngine] = useState<FlowerPanelsEngine | null>(null);
++  return (
++    <div className="relative h-full w-full">
++      <FlowerThree panels onPanelsEngine={setEngine} />
++      {engine && <FlowerLabPanel engine={engine} />}
++    </div>
++  );
+ }
+diff --git a/portfolio/app/lab/flower/page.tsx b/portfolio/app/lab/flower/page.tsx
+index f5219d9..696d0b1 100644
+--- a/portfolio/app/lab/flower/page.tsx
++++ b/portfolio/app/lab/flower/page.tsx
+@@ -1,13 +1,16 @@
+ import type { Metadata } from "next";
++import { notFound } from "next/navigation";
+ import FlowerLabClient from "./FlowerLabClient";
+ 
+-// Test bed: the homepage lily rebuilt in three.js (from public/models/lily.glb), to compare against the Spline version.
++// Sandbox for the flower panels (app/flower-panels-motion-spec.md §8): the real homepage lily and
++// panel module, plus an adjuster panel. Dev and preview builds only.
+ 
+ export const metadata: Metadata = {
+-  title: "lily — three.js",
++  title: "lily — flower panels lab",
+ };
+ 
+ export default function FlowerLabPage() {
++  if (process.env.VERCEL_ENV === "production") notFound();
+   return (
+     <main className="h-screen w-full bg-black">
+       <FlowerLabClient />
+diff --git a/portfolio/app/lib/featureFlags.ts b/portfolio/app/lib/featureFlags.ts
+index f74e5c8..6bdca0b 100644
+--- a/portfolio/app/lib/featureFlags.ts
++++ b/portfolio/app/lib/featureFlags.ts
+@@ -11,3 +11,9 @@
+ // the relevant component with it.
+ //
+ // export const FEATURE_X = process.env.NEXT_PUBLIC_FEATURE_X === "true";
++
++/**
++ * The flower head as five shader panels (app/flower-panels-motion-spec.md) instead of the glass
++ * windows, on the homepage. Opt-in: set NEXT_PUBLIC_FEATURE_FLOWER_PANELS=true. /lab/flower always shows them.
++ */
++export const FEATURE_FLOWER_PANELS = process.env.NEXT_PUBLIC_FEATURE_FLOWER_PANELS === "true";
