@@ -110,6 +110,16 @@ export type DitherLook = {
   albedoFloor: number;
   /** With `bayer`: farther surfaces darker, up to this much (the archived panel's depth darkening). */
   depthDarken: number;
+  /** With `bayer`: how often a small motif (ring, cross, checker clump) is stamped into solid areas, ink against the area (0 = none … 1 = every motif cell). */
+  motifs: number;
+  /** With `bayer`: the stem and leaves use the archived panel's dither (as in dither-prev.png) on dots half the size; this scales their shade (0.5 = about the reference's density, lower darker, higher lighter; never solid either way). */
+  stemShade: number;
+  /** With `bayer`: how far a small-scale noise swings the stem and leaves' shade (patches a few dots across: the reference's black holes, white flecks and changes of pattern). */
+  stemNoise: number;
+  /** With `bayer`: the stem alone (not the leaves) at this share of that shade, so it sits darker than the flower above it. */
+  stemOnly: number;
+  /** With `bayer`: how much of the half-tone areas becomes diagonal hatch instead of checker, in noise patches (the stem and leaves get more). */
+  hatch: number;
 };
 
 /** DITHER: each cell's tone, through its own curve, picks a 4×4 tile of dots in its part's highlight colour on its ground. */
@@ -273,6 +283,11 @@ export const HEAD_PIXELS_DEFAULTS: HeadPixelsParams = {
         thresholdDrift: 0.2,
         albedoFloor: 0.45,
         depthDarken: 0.6,
+        motifs: 0.35,
+        stemShade: 0.65,
+        stemNoise: 0.3,
+        stemOnly: 0.55,
+        hatch: 0.35,
       },
       parts: {
         ditherScale: 4,
@@ -292,6 +307,11 @@ export const HEAD_PIXELS_DEFAULTS: HeadPixelsParams = {
         thresholdDrift: 0,
         albedoFloor: 0,
         depthDarken: 0,
+        motifs: 0,
+        stemShade: 1,
+        stemNoise: 0,
+        stemOnly: 1,
+        hatch: 0,
       },
     },
     partPatterns: false,
@@ -382,6 +402,13 @@ uniform int uSolidStamens;
 uniform int uBayer;
 uniform float uDitherAlbedoFloor;
 uniform float uDepthDarkenD;
+uniform float uMotifs;
+uniform float uStemShade;
+uniform float uStemNoise;
+uniform float uStemOnly;
+uniform float uHatch;
+// dither-prev.png's small marks, 4×4 (bit y*4+x): a ring, an x, a checker clump, a plus.
+const int MOTIFS[4] = int[4](0x6996, 0x0A4A, 0x5A5A, 0x0272);
 /** The archived panel's shading (for the Bayer look): light × full albedo (from a floor) × farther-is-darker. */
 float bayerShade(vec2 c) {
   vec4 nt = texture(uNormal, cap(c));
@@ -567,7 +594,51 @@ void main() {
   // Snapped to patternSteps levels first (0, ¼, ½, ¾, 1 at 5), so areas read as solid, checker or
   // clear patterns rather than every density in between.
   float tq = floor(t * (n - 1.0) + 0.5) / (n - 1.0);
-  if (uBayer == 1 && uPartPatterns == 0) on = tq > (BAYER4[q.y * 4 + q.x] + 0.5) / 16.0;
+  bool stemTexture = uBayer == 1 && uPartPatterns == 0 && green;
+  if (uBayer == 1 && uPartPatterns == 0) {
+    on = tq > (BAYER4[q.y * 4 + q.x] + 0.5) / 16.0;
+    bool midTone = tq > 0.01 && tq < 0.99;
+    // Half-tone patches as diagonal hatch (2 on, 2 off) rather than checker; more on the stem and leaves.
+    float hn = noise3(vec3(dot * 0.09, uSeed + 7.0));
+    if (midTone && hn > 0.35 - uHatch * (green ? 1.1 : 0.6)) {
+      ivec2 d = ivec2(dot);
+      on = ((d.x - d.y) & 3) < 2;
+    }
+    // Motifs: one 4×4 mark per 6×6-dot cell where the hash picks it, in solid areas only, inked
+    // against the area (black on white, white on black).
+    vec2 mc = floor(dot / 6.0);
+    ivec2 mq = ivec2(dot - mc * 6.0) - 1;
+    float h = hash12(mc + uSeed * 13.0);
+    if (!midTone && !stemTexture && h < uMotifs && all(greaterThanEqual(mq, ivec2(0))) && all(lessThan(mq, ivec2(4)))) {
+      int m = MOTIFS[int(hash12(mc * 1.7 + 3.1) * 4.0) & 3];
+      if (((m >> (mq.y * 4 + mq.x)) & 1) == 1) on = tq < 0.5;
+    }
+  }
+  if (stemTexture) {
+    // The stem and leaves: the archived DITHER panel's own dither (the one dither-prev.png was
+    // made from), unchanged: its shade (ambient 0.3 + diffuse, farther darker, times the albedo, so
+    // never solid) against the full 16-level 4×4 Bayer on dots half the size, with its slow drift.
+    // Bayer's in-between levels are what draw the reference's diagonal lines and checker.
+    ivec2 f = ivec2(floor((px - uAnchor) / max(uDitherPx * 0.75, 1.0)));
+    vec2 fc = toCapture((vec2(f) + 0.5) * max(uDitherPx * 0.75, 1.0) + uAnchor); // this fine dot's own sample
+    if (isBg(fc) || !(partAt(fc) == ${PART.stem} || partAt(fc) == ${PART.leaf})) fc = c;
+    // (lightAt: here dot() is shadowed by the dot-grid variable.)
+    float sh = (0.3 + 0.7 * lightAt(fc)) * mix(1.0, 1.0 - uDepthDarkenD, depth01(fc)) * texture(uNormal, cap(fc)).a;
+    sh = sh * uStemShade * 3.6 * (partAt(fc) == ${PART.stem} ? uStemOnly : 1.0) + uThresholdDrift * noise3(vec3(vec2(f) * 0.04, uTime * 0.2 + uSeed))
+       // One noise value per 4×4 Bayer tile, so each tile draws a whole pattern (grid dots, diagonal
+       // lines, checker, holes) and the pattern changes tile to tile, as in the reference.
+       + uStemNoise * noise3(vec3(floor(vec2(f) / 4.0) * 0.45, uTime * 0.15 + uSeed + 11.0));
+    ivec2 bq = f & 3;
+    float thr = (BAYER4[bq.y * 4 + bq.x] + 0.5) / 16.0;
+    // In noise patches (more with hatch), a diagonal ordered matrix instead of Bayer: it fills
+    // whole "\\" lines, one diagonal at a time (thin lines, 2-on-2-off stripes, 3-on-1-off), which
+    // is the reference's leaf and stem hatching.
+    if (noise3(vec3(floor(vec2(f) / 4.0) * 0.3, uSeed + 5.0)) > 0.35 - uHatch * 1.0) {
+      const int SUB[4] = int[4](0, 2, 1, 3);
+      thr = (float(((f.x - f.y) & 3) * 4 + SUB[f.x & 3]) + 0.5) / 16.0;
+    }
+    on = sh > thr;
+  }
   fragColor = vec4(on ? hi : ground, 1.0);
 #else
   fragColor = vec4(mix(lo, hi, tone), 1.0);
@@ -676,6 +747,11 @@ export class HeadPixels {
       uBayer: { value: 0 },
       uDitherAlbedoFloor: { value: 0 },
       uDepthDarkenD: { value: 0 },
+      uMotifs: { value: 0 },
+      uStemShade: { value: 1 },
+      uStemNoise: { value: 0 },
+      uStemOnly: { value: 1 },
+      uHatch: { value: 0 },
       uColor: { value: this.target.textures[0] },
       uNormal: { value: this.target.textures[1] },
       uDepth: { value: this.target.depthTexture },
@@ -974,6 +1050,11 @@ export class HeadPixels {
     u.uBayer.value = look.bayer ? 1 : 0;
     u.uDitherAlbedoFloor.value = look.albedoFloor;
     u.uDepthDarkenD.value = look.depthDarken;
+    u.uMotifs.value = look.motifs;
+    u.uStemShade.value = look.stemShade;
+    u.uStemNoise.value = look.stemNoise;
+    u.uStemOnly.value = look.stemOnly;
+    u.uHatch.value = look.hatch;
     u.uPartPatterns.value = d.partPatterns ? 1 : 0;
     u.uDitherGround.value = d.ditherGround === "black" ? 1 : 0;
     u.uGreenGround.value = d.greenGround === "black" ? 1 : 0;

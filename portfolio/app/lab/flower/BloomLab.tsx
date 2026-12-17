@@ -279,6 +279,11 @@ export default function BloomLab() {
                     <>
                       <Slider label="albedoFloor (bayer)" min={0} max={1} step={0.01} value={look.albedoFloor} onChange={(v) => setLook({ albedoFloor: v })} />
                       <Slider label="depthDarken (bayer)" min={0} max={1} step={0.01} value={look.depthDarken} onChange={(v) => setLook({ depthDarken: v })} />
+                      <Slider label="motifs (bayer)" min={0} max={1} step={0.01} value={look.motifs} onChange={(v) => setLook({ motifs: v })} />
+                      <Slider label="stem+leaf shade (bayer)" min={0} max={1} step={0.01} value={look.stemShade} onChange={(v) => setLook({ stemShade: v })} />
+                      <Slider label="stemNoise (bayer)" min={0} max={0.6} step={0.01} value={look.stemNoise} onChange={(v) => setLook({ stemNoise: v })} />
+                      <Slider label="stem only (bayer)" min={0.2} max={1} step={0.01} value={look.stemOnly} onChange={(v) => setLook({ stemOnly: v })} />
+                      <Slider label="hatch (bayer)" min={0} max={1} step={0.01} value={look.hatch} onChange={(v) => setLook({ hatch: v })} />
                     </>
                   )}
                   <label className="flex items-center justify-between">
