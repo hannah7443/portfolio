@@ -18,6 +18,7 @@ import {
   type DitherParams,
   type DitherTile,
   type DotsParams,
+  type BlobsParams,
   type EffectKind,
   type EffectTarget,
   type HeadPixelsParams,
@@ -184,6 +185,10 @@ export default function BloomLab() {
     }));
   const setDither = (patch: Partial<DitherParams>) => setEffect((e) => ({ ...e, dither: { ...e.dither, ...patch } }));
   const setDots = (patch: Partial<DotsParams>) => setEffect((e) => ({ ...e, dots: { ...e.dots, ...patch } }));
+  // BLOBS and BLOB-PIXEL share one folder, each with its own settings.
+  const blobKey = effect.effect === "blob-pixel" ? "blobPixel" : "blobs";
+  const blobs = effect[blobKey];
+  const setBlobs = (patch: Partial<BlobsParams>) => setEffect((e) => ({ ...e, [blobKey]: { ...e[blobKey], ...patch } }));
 
   return (
     <div className="relative h-full w-full">
@@ -394,6 +399,63 @@ export default function BloomLab() {
                   <Slider label="tickHz" min={2} max={30} step={1} value={effect.dots.tickHz} onChange={(v) => setDots({ tickHz: v })} />
                   <button type="button" className={button} onClick={() => void navigator.clipboard.writeText(JSON.stringify(effect.dots, null, 2))}>
                     copy dots params
+                  </button>
+                </div>
+              </details>
+            )}
+            {(effect.effect === "blobs" || effect.effect === "blob-pixel") && (
+              <details open className="flex flex-col gap-2 border border-white/20 p-2">
+                <summary className="cursor-pointer">{effect.effect === "blob-pixel" ? "BLOB-PIXEL" : "BLOBS"}</summary>
+                <div className="mt-2 flex flex-col gap-2">
+                  <span className="opacity-60">white in both modes; lengths in cells (cell: cellSize below)</span>
+                  <Slider label="meltPreview" min={0} max={1} step={0.01} value={blobs.meltPreview} onChange={(v) => setBlobs({ meltPreview: v })} />
+                  {(
+                    [
+                      ["maskThreshold", 0, 1, 0.01],
+                      ["gapW", 1, 6, 1],
+                      ["gapH", 1, 6, 1],
+                      ["gapContrast", -0.1, 0.3, 0.005],
+                      ["gapNoise", 0, 0.3, 0.005],
+                      ["seam", 0, 0.6, 0.01],
+                      ["faceFacing", 0, 1, 0.01],
+                      ["faceEdge", 0, 0.03, 0.0005],
+                      ["faceGapPx", 0, 4, 0.1],
+                      ["faceRound", 0, 8, 0.1],
+                      ["faceMeltBlur", 1, 16, 0.5],
+                      ["corner", 0, 0.5, 0.01],
+                      ["kRest", 0, 0.5, 0.01],
+                      ["kMelt", 0, 2, 0.01],
+                      ["dilateMax", 0, 1, 0.01],
+                      ["wobble", 0, 1, 0.01],
+                      ["wobbleFreq", 0, 5, 0.1],
+                      ["hotspotRadius", 0.1, 1, 0.01],
+                      ["hotspotPeriod", 2, 20, 0.5],
+                      ["dripAmp", 0, 2, 0.01],
+                      ["dripFreq", 0, 10, 0.1],
+                      ["dripSpeed", 0, 2, 0.01],
+                    ] as const
+                  ).map(([k, min, max, step]) => (
+                    <Slider key={k} label={k} min={min} max={max} step={step} value={blobs[k]} onChange={(v) => setBlobs({ [k]: v })} />
+                  ))}
+                  <label className="flex items-center justify-between">
+                    <span>hotspotPath</span>
+                    <select
+                      className="bg-black"
+                      value={blobs.hotspotPath}
+                      onChange={(e) => setBlobs({ hotspotPath: e.target.value as BlobsParams["hotspotPath"] })}
+                    >
+                      <option value="sweep">sweep</option>
+                      <option value="wander">wander</option>
+                    </select>
+                  </label>
+                  {(["faces", "showCells", "showHotspot", "showField"] as const).map((k) => (
+                    <label key={k} className="flex items-center justify-between">
+                      <span>{k}</span>
+                      <input type="checkbox" checked={blobs[k]} onChange={(e) => setBlobs({ [k]: e.target.checked })} />
+                    </label>
+                  ))}
+                  <button type="button" className={button} onClick={() => void navigator.clipboard.writeText(JSON.stringify(blobs, null, 2))}>
+                    copy blobs params
                   </button>
                 </div>
               </details>

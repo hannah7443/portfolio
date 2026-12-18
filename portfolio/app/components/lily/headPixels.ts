@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { PANEL_COMMON, PANEL_VERT } from "../../lib/shaders/flowerPanels/panelCommon";
 import { DOT_GLYPH_GLSL, DOT_GLYPH_LEVELS } from "../../lib/shared/dotGlyphs";
-import { NOISE_PERM } from "../../lib/shared/random";
+import { NOISE_PERM, noise } from "../../lib/shared/random";
 import { COLORS, isAnther, isHeadPart, isPetal, isStemOrLeaf, isStemPart } from "./lily";
 
 // PIXELS over the flower (steps 2 and 2b of the flower effects). The passes, all through `render()`:
@@ -31,8 +31,10 @@ export type EffectTarget = "head" | "all";
 
 export type ColourMode = "mono" | "parts";
 /** Which effect draws the flower. Every one uses the same capture, cell grid, light and tones. */
-export type EffectKind = "pixels" | "dither" | "dots";
-export const EFFECT_KINDS: EffectKind[] = ["pixels", "dither", "dots"];
+export type EffectKind = "pixels" | "dither" | "dots" | "blobs" | "blob-pixel";
+export const EFFECT_KINDS: EffectKind[] = ["pixels", "dither", "dots", "blobs", "blob-pixel"];
+/** The BLOBS family: BLOB-PIXEL is BLOBS with its own settings (seams between larger rectangles). */
+const isBlobKind = (k: EffectKind) => k === "blobs" || k === "blob-pixel";
 
 /**
  * DITHER's tiles: 4×4 dot patterns, bit (y * 4 + x) set where the dot is on. One per ladder step,
@@ -168,6 +170,60 @@ export type DotsParams = {
   popHold: number;
   tickHz: number;
 };
+/**
+ * BLOBS (reference: app/_archive/flower-panels/reference/BLOBS-FIX (1).md, minus the panel's crop,
+ * rotation and overflow): the flower's cells on the shared grid as one flat white union of rounded
+ * rectangles, with black holes where a cell is dark. A melt hotspot travels across the flower,
+ * swelling and fusing the cells under it and sagging the lower edges down, then they return to
+ * the crisp rest shape. Smooth motion (the one effect that isn't stepped). Lengths in cells.
+ */
+export type BlobsParams = {
+  /** A cell is on when at least half of it is flower and its shade is above this. */
+  maskThreshold: number;
+  /** Gaps inside the flower: a block of gapW × gapH cells goes off when it's darker than its 4 side neighbours (each jittered by gapNoise) and at least gapContrast under their mean. */
+  gapW: number;
+  gapH: number;
+  gapContrast: number;
+  gapNoise: number;
+  /** A thin black seam along the gapW × gapH grid (cells), so each larger rectangle shows; it closes under the melt. */
+  seam: number;
+  /**
+   * The model's own cube faces instead of the cell grid: the faces that look at the camera, lit,
+   * are the rectangles; side faces, shadow and depth breaks between cubes are the gaps. They join
+   * into one rounded shape (a light blur of the mask, thresholded) and melt through a heavier one.
+   */
+  faces: boolean;
+  /** A face is a rectangle when it turns at least this much toward the camera (normal's z). */
+  faceFacing: number;
+  /** Where the depth bends by more than this share of the distance within faceGapPx: a gap (a step between cubes or onto a side face). */
+  faceEdge: number;
+  faceGapPx: number;
+  /** The union's rounding at rest, and the melt's (blur, CSS px). */
+  faceRound: number;
+  faceMeltBlur: number;
+  /** The rectangles' outer corner radius (cells). */
+  corner: number;
+  /** Smooth-min radius at rest (fillets the inner corners) and inside the melt. */
+  kRest: number;
+  kMelt: number;
+  /** How far the shape swells inside the melt, and lobes on top of that (cells), at this noise frequency. */
+  dilateMax: number;
+  wobble: number;
+  wobbleFreq: number;
+  /** The hotspot: radius (share of the head's width), loop length (s) and path, through the head. */
+  hotspotRadius: number;
+  hotspotPeriod: number;
+  hotspotPath: "sweep" | "wander";
+  /** The sag below lower edges inside the melt (cells), its waviness across and its speed. */
+  dripAmp: number;
+  dripFreq: number;
+  dripSpeed: number;
+  /** Forces the melt everywhere (0–1), for tuning. */
+  meltPreview: number;
+  showCells: boolean;
+  showHotspot: boolean;
+  showField: boolean;
+};
 export type RampId = "petal" | "green" | "stalk" | "tip";
 /** A part's colours at the darkest and lightest step, "#rrggbb" (sRGB). */
 export type Ramp = { shadow: string; highlight: string };
@@ -216,6 +272,9 @@ export type HeadPixelsParams = {
   effect: EffectKind;
   dither: DitherParams;
   dots: DotsParams;
+  blobs: BlobsParams;
+  /** BLOB-PIXEL: the BLOBS shader with seams, so the flower reads as larger rectangles with gaps. */
+  blobPixel: BlobsParams;
   target: EffectTarget;
   view: HeadPixelsView;
 };
@@ -376,6 +435,66 @@ export const HEAD_PIXELS_DEFAULTS: HeadPixelsParams = {
     popHold: 250,
     tickHz: 12,
   },
+  blobs: {
+    maskThreshold: 0.48,
+    gapW: 2,
+    gapH: 3,
+    gapContrast: 0,
+    gapNoise: 0.2,
+    seam: 0,
+    faces: true,
+    faceFacing: 0.5,
+    faceEdge: 0.004,
+    faceGapPx: 1.5,
+    faceRound: 2,
+    faceMeltBlur: 10,
+    corner: 0.14,
+    kRest: 0.08,
+    kMelt: 1.3,
+    dilateMax: 0.7,
+    wobble: 0.35,
+    wobbleFreq: 1.6,
+    hotspotRadius: 0.45,
+    hotspotPeriod: 8,
+    hotspotPath: "sweep",
+    dripAmp: 1.2,
+    dripFreq: 3,
+    dripSpeed: 0.4,
+    meltPreview: 0,
+    showCells: false,
+    showHotspot: false,
+    showField: false,
+  },
+  blobPixel: {
+    maskThreshold: 0.48,
+    gapW: 2,
+    gapH: 3,
+    gapContrast: 0,
+    gapNoise: 0.2,
+    seam: 0.25,
+    faces: false,
+    faceFacing: 0.5,
+    faceEdge: 0.004,
+    faceGapPx: 1.5,
+    faceRound: 2,
+    faceMeltBlur: 10,
+    corner: 0.14,
+    kRest: 0.08,
+    kMelt: 1.3,
+    dilateMax: 0.7,
+    wobble: 0.35,
+    wobbleFreq: 1.6,
+    hotspotRadius: 0.45,
+    hotspotPeriod: 8,
+    hotspotPath: "sweep",
+    dripAmp: 1.2,
+    dripFreq: 3,
+    dripSpeed: 0.4,
+    meltPreview: 0,
+    showCells: false,
+    showHotspot: false,
+    showField: false,
+  },
   target: "all",
   view: "final",
 };
@@ -522,6 +641,87 @@ int popLevel(vec2 cell, int base, int maxLevel) {
   return min(base, i + 1);
 }
 #endif
+#ifdef EFFECT_BLOBS
+uniform sampler2D uBlobCells; // per cell: r = on; texel (x, y) is cell uBlobOrigin + (x, y)
+uniform vec2 uBlobOrigin;
+uniform vec2 uBlobSize;
+uniform vec3 uHot;            // hotspot centre (CSS px) and amount
+uniform float uHotRadius;     // CSS px
+uniform float uCorner;
+uniform float uKRest;
+uniform float uKMelt;
+uniform float uDilateMax;
+uniform float uWobble;
+uniform float uWobbleFreq;
+uniform float uDripAmp;
+uniform float uDripFreq;
+uniform float uDripSpeed;
+uniform float uMeltPreview;
+uniform float uFlowerW;       // the flower's width on screen, CSS px (noise scales)
+uniform int uFaces;           // BLOBS: the model's own cube faces instead of the cell grid
+uniform sampler2D uFaceSmall; // the face mask, lightly blurred (the rounded union at rest)
+uniform sampler2D uFaceLarge; // and heavily blurred (the melt)
+uniform vec4 uFaceRect;       // the face textures' rect on screen (CSS px)
+uniform vec2 uGapBlock;  // the rectangles' size (cells), shared with the mask's gaps
+uniform float uSeam;     // the black seam between rectangles (cells)
+uniform int uShowCells;
+uniform int uShowHotspot;
+uniform int uShowField;
+bool blobOn(vec2 c) {
+  vec2 t = c - uBlobOrigin;
+  if (any(lessThan(t, vec2(0.0))) || any(greaterThanEqual(t, uBlobSize))) return false;
+  return texelFetch(uBlobCells, ivec2(t), 0).r > 0.5;
+}
+/** Polynomial smooth-min (BLOBS-FIX §4.2). */
+float sminP(float a, float b, float k) {
+  k = max(k, 1e-4);
+  float h = max(k - abs(a - b), 0.0) / k;
+  return min(a, b) - h * h * k * 0.25;
+}
+/** A box with its own radius per corner: r = (+x+y, +x−y, −x+y, −x−y). */
+float sdRoundBox4(vec2 p, vec2 b, vec4 r) {
+  r.xy = p.x > 0.0 ? r.xy : r.zw;
+  r.x = p.y > 0.0 ? r.x : r.y;
+  vec2 q = abs(p) - b + r.x;
+  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r.x;
+}
+/**
+ * The union of the on cells' rectangles around g (cells), as the archived panel built it: only the
+ * union's outer corners are rounded (a cell corner with neither neighbour on that side); the inner
+ * ones are filleted by the smooth-min.
+ */
+float blobField(vec2 g, float k) {
+  vec2 base = floor(g);
+  bool on[81];
+  for (int j = 0; j < 9; j++)
+    for (int i = 0; i < 9; i++) on[j * 9 + i] = blobOn(base + vec2(float(i - 4), float(j - 4)));
+  float d = 1e5;
+  for (int j = 1; j < 8; j++) {
+    for (int i = 1; i < 8; i++) {
+      if (!on[j * 9 + i]) continue;
+      bool r = on[j * 9 + i + 1];
+      bool l = on[j * 9 + i - 1];
+      bool u = on[(j + 1) * 9 + i];
+      bool dn = on[(j - 1) * 9 + i];
+      vec4 rad = vec4(r || u ? 0.0 : uCorner, r || dn ? 0.0 : uCorner, l || u ? 0.0 : uCorner, l || dn ? 0.0 : uCorner);
+      vec2 c = base + vec2(float(i - 4), float(j - 4));
+      // Each cell reaches halfway into any on neighbour, so shared edges sit deep inside the
+      // union (a bare overlap antialiases to grey seams at small cells): one box across, one box
+      // down, never both at once, which would also fill the corner of an off diagonal cell.
+      vec2 q = g - (c + 0.5);
+      float lx = l ? -1.0 : -0.5;
+      float hx = r ? 1.0 : 0.5;
+      float ly = dn ? -1.0 : -0.5;
+      float hy = u ? 1.0 : 0.5;
+      float across = sdRoundBox4(q - vec2(0.5 * (lx + hx), 0.0), vec2(0.5 * (hx - lx), 0.5), rad);
+      float down = sdRoundBox4(q - vec2(0.0, 0.5 * (ly + hy)), vec2(0.5, 0.5 * (hy - ly)), rad);
+      d = sminP(d, min(across, down), k);
+    }
+  }
+  // Cap at the neighbourhood's reach, so the field has no jumps where it changes.
+  return min(d, 3.0);
+}
+#endif
 uniform vec2 uStatsOrigin; // STATS: the first cell, and every uStatsStride-th one after it
 uniform float uStatsStride;
 uniform vec2 uStatsGrid;
@@ -584,6 +784,72 @@ void main() {
     else fragColor = vec4(vec3(1.0 - depth01(c)), 1.0);
     return;
   }
+#ifdef EFFECT_BLOBS
+  // Flat white goo: the cell union, swollen and fused under the hotspot, sagging down. Its own
+  // silhouette (drips hang past the flower); transparent everywhere else.
+  {
+    vec2 g = (px - uAnchor) / uCellPx;
+    float h = max(uHot.z * smoothstep(uHotRadius, 0.0, distance(px, uHot.xy)), uMeltPreview);
+    if (uFaces == 1) {
+      // The cube faces: the lightly blurred mask, thresholded, is their rounded union; under the
+      // melt the heavier blur and a lower threshold swell them together and close the gaps, and
+      // the shape sampled higher up hangs below lower edges.
+      vec2 fuv = (px - uFaceRect.xy) / uFaceRect.zw;
+      float v = mix(texture(uFaceSmall, fuv).r, texture(uFaceLarge, fuv).r, h);
+      float sagPx = uDripAmp * uCellPx * h * (0.6 + 0.4 * noise3(vec3(px.x / uFlowerW * uDripFreq, uTime * uDripSpeed, uSeed)));
+      if (sagPx > 0.5) {
+        vec2 fu2 = (px - vec2(0.0, sagPx) - uFaceRect.xy) / uFaceRect.zw;
+        v = max(v, mix(texture(uFaceSmall, fu2).r, texture(uFaceLarge, fu2).r, h));
+      }
+      float t = 0.5 - h * (0.5 * uDilateMax + 0.3 * uWobble * noise3(vec3(px / uFlowerW * uWobbleFreq, uTime * 0.35 + uSeed)));
+      t = clamp(t, 0.04, 0.9);
+      float w = max(fwidth(v), 1e-3);
+      float a = smoothstep(t - w, t + w, v);
+      vec4 col = vec4(vec3(1.0), a);
+      if (uShowHotspot == 1) {
+        float ring = abs(distance(px, uHot.xy) - uHotRadius);
+        col = mix(col, vec4(0.2, 0.6, 1.0, 1.0), (1.0 - smoothstep(0.0, 1.5, ring)) * max(uHot.z, 0.3));
+      }
+      if (col.a <= 0.0) discard;
+      fragColor = col;
+      return;
+    }
+    float k = mix(uKRest, uKMelt, h);
+    float dl = uDilateMax * h + uWobble * h * noise3(vec3(px / uFlowerW * uWobbleFreq, uTime * 0.35 + uSeed));
+    float d = blobField(g, k) - dl;
+    // Screen-down is +y here: the shape sampled higher up, unioned in, hangs below lower edges.
+    float sag = uDripAmp * h * (0.6 + 0.4 * noise3(vec3(px.x / uFlowerW * uDripFreq, uTime * uDripSpeed, uSeed)));
+    if (sag > 0.01) d = sminP(d, blobField(g - vec2(0.0, sag), k) - dl, k);
+    // Seams: the union cut along the gaps' block grid, so it reads as separate larger rectangles
+    // (each gap a missing one). The melt closes them.
+    float seam = uSeam * (1.0 - h);
+    if (seam > 0.001) {
+      vec2 bc = (floor(g / uGapBlock) + 0.5) * uGapBlock;
+      d = max(d, sdRoundBox4(g - bc, 0.5 * uGapBlock - 0.5 * seam, vec4(uCorner)));
+    }
+    float aa = max(fwidth(d), 1e-4);
+    float a = 1.0 - smoothstep(-aa, aa, d);
+    vec4 col = vec4(vec3(1.0), a);
+    if (uShowField == 1) {
+      float band = 0.5 + 0.5 * cos(d * 6.2831 * 4.0);
+      col = mix(col, vec4(vec3(0.25 + 0.5 * band) * (d < 0.0 ? 1.0 : 0.6), 1.0), 0.7);
+    }
+    if (uShowCells == 1) {
+      vec2 f = fract(g);
+      float line = 1.0 - smoothstep(0.0, fwidth(g.x) * 1.5, min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)));
+      if (blobOn(floor(g))) col = col + vec4(0.0, 0.35, 0.0, 0.35) * (1.0 - col.a);
+      col = mix(col, vec4(1.0, 0.2, 0.2, 1.0), line);
+    }
+    if (uShowHotspot == 1) {
+      float ring = abs(distance(px, uHot.xy) - uHotRadius);
+      col = mix(col, vec4(0.2, 0.6, 1.0, 1.0), (1.0 - smoothstep(0.0, 1.5, ring)) * max(uHot.z, 0.3));
+    }
+    if (col.a <= 0.0) discard;
+    // Straight alpha (the material blends normally).
+    fragColor = col;
+    return;
+  }
+#endif
   // Square cells from the anchor; each takes the face under its centre, or nothing.
   vec2 cell = floor((px - uAnchor) / uCellPx);
   vec2 c = cellCapture(cell);
@@ -791,6 +1057,158 @@ void main() {
 }
 `;
 
+/**
+ * BLOBS pre-pass: one texel per cell (texel (x, y) is cell uBlobOrigin + (x, y)), on when at least
+ * half the cell is flower (3×3 samples) and their mean shade is above the threshold; g marks the
+ * head's cells. The shade is
+ * the light (and farther a little darker), not the base colour, so the green bud and the stem stay
+ * in; dark faces become holes.
+ */
+const BLOB_MASK_FRAG = /* glsl */ `
+${PANEL_COMMON}
+uniform vec4 uCapRect;
+uniform vec2 uAnchor;
+uniform float uCellPx;
+uniform vec2 uBlobOrigin;
+uniform float uShadowStrength;
+uniform float uMaskThreshold;
+uniform vec2 uGapBlock;      // the gaps' rectangle, in cells
+uniform float uGapContrast;  // a block this much darker than the flower round it is a gap
+uniform float uGapNoise;
+vec2 toCapture(vec2 px) { return (px - uCapRect.xy) / uCapRect.zw; }
+float lightAt(vec2 c) {
+  vec3 N = normalize(texture(uNormal, cap(c)).xyz * 2.0 - 1.0);
+  return mix(1.0, max(dot(N, uLightDir), 0.0), uShadowStrength) * mix(1.0, 0.7, depth01(c));
+}
+/** A block's mean light (x) and whether all of it is flower (y), from one sample per cell. */
+vec2 blockLight(vec2 b) {
+  float n = 0.0;
+  float sum = 0.0;
+  float cells = uGapBlock.x * uGapBlock.y;
+  for (int j = 0; j < 6; j++) {
+    for (int i = 0; i < 6; i++) {
+      if (float(i) >= uGapBlock.x || float(j) >= uGapBlock.y) continue;
+      vec2 c = toCapture(uAnchor + (b * uGapBlock + vec2(float(i), float(j)) + 0.5) * uCellPx);
+      if (isBg(c)) continue;
+      n += 1.0;
+      sum += lightAt(c);
+    }
+  }
+  // Jittered per block, so flat shading still picks out some blocks.
+  return vec2(sum / max(n, 1.0) + uGapNoise * (hash12(b + uSeed * 3.1) - 0.5), n >= cells ? 1.0 : 0.0);
+}
+void main() {
+  vec2 cell = uBlobOrigin + floor(gl_FragCoord.xy);
+  float covered = 0.0;
+  float sum = 0.0;
+  float head = 0.0;
+  for (int j = 0; j < 3; j++) {
+    for (int i = 0; i < 3; i++) {
+      vec2 c = toCapture(uAnchor + (cell + (vec2(float(i), float(j)) + 0.5) / 3.0) * uCellPx);
+      if (isBg(c)) continue;
+      covered += 1.0;
+      if (int(texture(uColor, cap(c)).a * 8.0) <= ${PART.tip}) head += 1.0;
+      sum += lightAt(c);
+    }
+  }
+  bool on = covered >= 4.5 && sum / max(covered, 1.0) > uMaskThreshold;
+  // Gaps inside the flower: a whole block (all flower) darker than its four side neighbours, and
+  // by gapContrast under its neighbourhood's mean, goes off. Gaps never share a side, so the union
+  // reads as larger rectangles with rectangular slots between them.
+  if (on) {
+    vec2 b = floor((cell + 0.5) / uGapBlock);
+    vec2 own = blockLight(b);
+    if (own.y > 0.5) {
+      float n = 0.0;
+      float sum2 = 0.0;
+      bool darkest = true;
+      for (int j = -1; j <= 1; j++) {
+        for (int i = -1; i <= 1; i++) {
+          if (i == 0 && j == 0) continue;
+          vec2 o = blockLight(b + vec2(float(i), float(j)));
+          if (o.y < 0.5) continue;
+          n += 1.0;
+          sum2 += o.x;
+          if (o.x <= own.x && (i == 0 || j == 0)) darkest = false;
+        }
+      }
+      if (n > 0.0 && darkest && own.x < sum2 / n - uGapContrast) on = false;
+    }
+  }
+  // g: the cell is mostly flower head (petals, stalks, tips), for the hotspot's path.
+  fragColor = vec4(on ? 1.0 : 0.0, head >= 4.5 ? 1.0 : 0.0, 0.0, 1.0);
+}
+`;
+/**
+ * BLOBS' faces: one texel per CSS px over the effect's quad. On where the flower's surface turns to
+ * the camera and is lit; off on side faces, in shadow and along depth breaks between cubes, so the
+ * cube faces come out as separate rectangles.
+ */
+const FACE_MASK_FRAG = /* glsl */ `
+${PANEL_COMMON}
+uniform vec4 uCapRect;
+uniform vec4 uFaceRect;
+uniform float uShadowStrength;
+uniform float uMaskThreshold;
+uniform float uFaceFacing;
+uniform float uFaceEdge;
+uniform float uFaceGapPx;
+vec2 toCapture(vec2 px) { return (px - uCapRect.xy) / uCapRect.zw; }
+float linDepthF(vec2 c) {
+  float z = rawDepth(c) * 2.0 - 1.0;
+  return 2.0 * uCamNear * uCamFar / (uCamFar + uCamNear - z * (uCamFar - uCamNear));
+}
+void main() {
+  vec2 px = uFaceRect.xy + gl_FragCoord.xy;
+  vec2 c = toCapture(px);
+  bool on = false;
+  if (!isBg(c)) {
+    vec3 N = normalize(texture(uNormal, cap(c)).xyz * 2.0 - 1.0);
+    float light = mix(1.0, max(dot(N, uLightDir), 0.0), uShadowStrength) * mix(1.0, 0.7, depth01(c));
+    on = N.z > uFaceFacing && light > uMaskThreshold;
+    // A face is flat, so its depth runs straight across it: where it bends (a step to another
+    // cube, or round onto a side face) within faceGapPx, it's a gap between the rectangles.
+    // Relative to the depth, so it holds at any scale.
+    float d0 = linDepthF(c);
+    for (int k = 0; k < 2; k++) {
+      vec2 o = (k == 0 ? vec2(1.0, 0.0) : vec2(0.0, 1.0)) * uFaceGapPx;
+      vec2 ca = toCapture(px + o);
+      vec2 cb = toCapture(px - o);
+      if (isBg(ca) || isBg(cb)) continue;
+      if (abs(linDepthF(ca) + linDepthF(cb) - 2.0 * d0) > uFaceEdge * d0) on = false;
+    }
+  }
+  fragColor = vec4(on ? 1.0 : 0.0, 0.0, 0.0, 1.0);
+}
+`;
+/** A separable Gaussian blur of a texture's red channel. */
+const FACE_BLUR_FRAG = /* glsl */ `
+precision highp float;
+uniform sampler2D uBlurSrc;
+uniform vec2 uBlurDir;
+uniform float uBlurSigma;
+out vec4 fragColor;
+void main() {
+  ivec2 size = textureSize(uBlurSrc, 0);
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  int r = int(ceil(uBlurSigma * 2.5));
+  float sum = 0.0;
+  float wsum = 0.0;
+  for (int i = -40; i <= 40; i++) {
+    if (i < -r || i > r) continue;
+    ivec2 q = clamp(p + ivec2(uBlurDir) * i, ivec2(0), size - 1);
+    float w = exp(-0.5 * float(i * i) / max(uBlurSigma * uBlurSigma, 1e-3));
+    sum += texelFetch(uBlurSrc, q, 0).r * w;
+    wsum += w;
+  }
+  fragColor = vec4(sum / wsum, 0.0, 0.0, 1.0);
+}
+`;
+/** BLOBS' mask: at most this many cells a side. */
+const MAX_BLOB_CELLS = 256;
+/** Cells of margin round the flower's bounds for BLOBS (swelling and drips reach past it). */
+const BLOB_MARGIN = 4;
+
 /** Pixels of padding round the projected bounds, so edge cells find their centres inside the capture. */
 const PAD = 4;
 const MAX_SIZE = 4096;
@@ -839,6 +1257,30 @@ export class HeadPixels {
   private readonly perm = new THREE.DataTexture(NOISE_PERM, 256, 1, THREE.RedFormat, THREE.UnsignedByteType);
   private readonly clock = performance.now();
   private readonly statsMaterial: THREE.RawShaderMaterial;
+  private readonly blobTarget = new THREE.WebGLRenderTarget(1, 1, {
+    minFilter: THREE.NearestFilter,
+    magFilter: THREE.NearestFilter,
+    depthBuffer: false,
+    generateMipmaps: false,
+  });
+  private readonly blobMaskMaterial: THREE.RawShaderMaterial;
+  /** BLOBS' faces: the mask, a blur scratch, and the light and heavy blurs. */
+  private readonly faceTargets = [0, 1, 2, 3].map(
+    () =>
+      new THREE.WebGLRenderTarget(1, 1, {
+        type: THREE.HalfFloatType,
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        depthBuffer: false,
+        generateMipmaps: false,
+      }),
+  );
+  private readonly faceMaskMaterial: THREE.RawShaderMaterial;
+  private readonly faceBlurMaterial: THREE.RawShaderMaterial;
+  /** The flower head's box on screen (CSS px), read back from the mask every few frames: the melt travels through it. */
+  private blobHead: { x: number; y: number; w: number; h: number } | null = null;
+  private blobReadFrame = 0;
+  private blobPixels = new Uint8Array(4);
   private readonly members: { mesh: THREE.Mesh; part: number }[] = [];
   private readonly saved: (THREE.Material | THREE.Material[])[] = [];
   private readonly anchor = new THREE.Vector3();
@@ -904,6 +1346,40 @@ export class HeadPixels {
       uTipPop: { value: 0 },
       uMotifPx: { value: 2 },
       uHatch: { value: 0 },
+      uBlobCells: { value: null as THREE.Texture | null },
+      uBlobOrigin: { value: new THREE.Vector2() },
+      uBlobSize: { value: new THREE.Vector2(1, 1) },
+      uHot: { value: new THREE.Vector3() },
+      uHotRadius: { value: 100 },
+      uCorner: { value: 0.14 },
+      uKRest: { value: 0.08 },
+      uKMelt: { value: 0.9 },
+      uDilateMax: { value: 0.45 },
+      uWobble: { value: 0.25 },
+      uWobbleFreq: { value: 1.6 },
+      uDripAmp: { value: 0.6 },
+      uDripFreq: { value: 3 },
+      uDripSpeed: { value: 0.4 },
+      uMeltPreview: { value: 0 },
+      uFlowerW: { value: 300 },
+      uShowCells: { value: 0 },
+      uShowHotspot: { value: 0 },
+      uShowField: { value: 0 },
+      uMaskThreshold: { value: 0.35 },
+      uGapBlock: { value: new THREE.Vector2(2, 3) },
+      uGapContrast: { value: 1 },
+      uGapNoise: { value: 0 },
+      uSeam: { value: 0 },
+      uFaces: { value: 0 },
+      uFaceSmall: { value: null as THREE.Texture | null },
+      uFaceLarge: { value: null as THREE.Texture | null },
+      uFaceRect: { value: new THREE.Vector4() },
+      uFaceFacing: { value: 0.5 },
+      uFaceEdge: { value: 0.004 },
+      uFaceGapPx: { value: 1.5 },
+      uBlurDir: { value: new THREE.Vector2() },
+      uBlurSigma: { value: 2 },
+      uBlurSrc: { value: null as THREE.Texture | null },
       uPartGlyphScale: { value: 0.7 },
       uPartGlyphLevels: { value: 4 },
       uPartToneLift: { value: 0 },
@@ -972,6 +1448,19 @@ export class HeadPixels {
       depthWrite: false,
       uniforms,
     });
+    uniforms.uBlobCells.value = this.blobTarget.texture;
+    this.blobMaskMaterial = new THREE.RawShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: PANEL_VERT,
+      fragmentShader: BLOB_MASK_FRAG,
+      depthTest: false,
+      depthWrite: false,
+      uniforms,
+    });
+    const pass = (fragmentShader: string) =>
+      new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: PANEL_VERT, fragmentShader, depthTest: false, depthWrite: false, uniforms });
+    this.faceMaskMaterial = pass(FACE_MASK_FRAG);
+    this.faceBlurMaterial = pass(FACE_BLUR_FRAG);
     this.effectMaterial = material;
     this.quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
     this.quad.frustumCulled = false;
@@ -986,7 +1475,7 @@ export class HeadPixels {
         glslVersion: THREE.GLSL3,
         vertexShader: PANEL_VERT,
         fragmentShader: EFFECT_FRAG,
-        defines: kind === "pixels" ? {} : { [`EFFECT_${kind.toUpperCase()}`]: "" },
+        defines: kind === "pixels" ? {} : { [`EFFECT_${isBlobKind(kind) ? "BLOBS" : kind.toUpperCase()}`]: "" },
         transparent: true,
         depthTest: false,
         depthWrite: false,
@@ -1235,8 +1724,10 @@ export class HeadPixels {
     const dt = dots.tone[p.colourMode];
     u.uDotsCurve.value.set(dt.blackPoint, dt.whitePoint, dt.contrast);
     u.uDotsJitter.value = dt.jitter;
-    // One quad over the bounds, grown by a cell so edge cells aren't cut off.
-    u.uRect.value.set(rect.x - cell, rect.y - cell, rect.w + 2 * cell, rect.h + 2 * cell);
+    // One quad over the bounds, grown by a cell so edge cells aren't cut off (BLOBS: by its margin,
+    // for the swelling and the drips).
+    const grow = isBlobKind(p.effect) ? BLOB_MARGIN * cell : cell;
+    u.uRect.value.set(rect.x - grow, rect.y - grow, rect.w + 2 * grow, rect.h + 2 * grow);
     u.uCapRect.value.set(rect.x, rect.y, rect.w, rect.h);
     u.uViewport.value.set(size.width, size.height);
     u.uAnchor.value.set(ax, ay);
@@ -1278,11 +1769,149 @@ export class HeadPixels {
       if (this.range) u.uRange.value.set(this.range.lo, this.range.hi);
     } else this.range = null;
 
+    if (isBlobKind(p.effect)) this.updateBlobs(renderer, rect, ax, ay, cell, grow);
+
     // 4. The effect.
     const autoClear = renderer.autoClear;
     renderer.autoClear = false;
     renderer.render(this.overlay, this.overlayCam);
     renderer.autoClear = autoClear;
+  }
+
+  /**
+   * BLOBS: its uniforms, the hotspot, and the cell mask (one texel per cell over the flower's
+   * bounds plus a margin) from the capture. The hotspot runs on the effect's own clock, which never
+   * stops, so each time blobs show they're at a different moment of the melt.
+   */
+  private updateBlobs(renderer: THREE.WebGLRenderer, rect: { x: number; y: number; w: number; h: number }, ax: number, ay: number, cell: number, grow: number) {
+    const q = this.params.effect === "blob-pixel" ? this.params.blobPixel : this.params.blobs;
+    const u = this.uniforms;
+    const c0 = Math.floor((rect.x - ax) / cell) - BLOB_MARGIN;
+    const r0 = Math.floor((rect.y - ay) / cell) - BLOB_MARGIN;
+    const gw = Math.min(MAX_BLOB_CELLS, Math.ceil((rect.x + rect.w - ax) / cell) + BLOB_MARGIN - c0);
+    const gh = Math.min(MAX_BLOB_CELLS, Math.ceil((rect.y + rect.h - ay) / cell) + BLOB_MARGIN - r0);
+    u.uBlobOrigin.value.set(c0, r0);
+    u.uBlobSize.value.set(gw, gh);
+    u.uMaskThreshold.value = q.maskThreshold;
+    u.uGapBlock.value.set(THREE.MathUtils.clamp(Math.round(q.gapW), 1, 6), THREE.MathUtils.clamp(Math.round(q.gapH), 1, 6));
+    u.uGapContrast.value = q.gapContrast;
+    u.uGapNoise.value = q.gapNoise;
+    u.uSeam.value = q.seam;
+    u.uFaces.value = q.faces ? 1 : 0;
+    u.uCorner.value = q.corner;
+    u.uKRest.value = q.kRest;
+    u.uKMelt.value = q.kMelt;
+    u.uDilateMax.value = q.dilateMax;
+    u.uWobble.value = q.wobble;
+    u.uWobbleFreq.value = q.wobbleFreq;
+    u.uDripAmp.value = q.dripAmp;
+    u.uDripFreq.value = q.dripFreq;
+    u.uDripSpeed.value = q.dripSpeed;
+    u.uMeltPreview.value = q.meltPreview;
+    u.uFlowerW.value = Math.max(1, rect.w);
+    u.uShowCells.value = q.showCells ? 1 : 0;
+    u.uShowHotspot.value = q.showHotspot ? 1 : 0;
+    u.uShowField.value = q.showField ? 1 : 0;
+    const head = this.blobHead ?? rect;
+    u.uHotRadius.value = q.hotspotRadius * head.w;
+    // The hotspot's path through the head (BLOBS-FIX §4.4): a left↔right sweep that also travels
+    // up and down the head, or a wander on the shared noise. Reduced motion: no melt.
+    const seed = 53;
+    const t = u.uTime.value / Math.max(1, q.hotspotPeriod) + seed * 0.137;
+    let hx: number;
+    let hy: number;
+    let ha: number;
+    if (q.hotspotPath === "wander") {
+      hx = 0.5 + 0.45 * noise(t * 1.3, 0, seed);
+      hy = 0.5 + 0.4 * noise(0, t * 1.3, seed);
+      const a = THREE.MathUtils.clamp(0.5 + 0.9 * noise(t * 0.9, 5.1, seed), 0, 1);
+      ha = a * a * (3 - 2 * a);
+    } else {
+      const th = t * Math.PI * 2;
+      hx = 0.5 + 0.38 * Math.sin(th) + 0.05 * noise(t * 3, 1.3, seed);
+      hy = 0.5 + 0.35 * Math.sin(2 * th + 1.1) + 0.05 * noise(1.7, t * 3, seed);
+      ha = 0.92 + 0.08 * noise(t * 2.3, 8.1, seed);
+    }
+    u.uHot.value.set(head.x + hx * head.w, head.y + hy * head.h, this.reducedMotion ? 0 : ha);
+    if (this.reducedMotion) u.uMeltPreview.value = 0;
+
+    if (q.faces) this.renderFaces(renderer, rect, grow, q);
+
+    // The mask pass: the quad fills the (tiny) cell target.
+    if (this.blobTarget.width !== gw || this.blobTarget.height !== gh) this.blobTarget.setSize(gw, gh);
+    const rectWas = u.uRect.value.clone();
+    const viewportWas = u.uViewport.value.clone();
+    u.uRect.value.set(0, 0, gw, gh);
+    u.uViewport.value.set(gw, gh);
+    this.quad.material = this.blobMaskMaterial;
+    renderer.setRenderTarget(this.blobTarget);
+    renderer.render(this.overlay, this.overlayCam);
+    // Every 15th frame (a small sync read): the head cells' box, for next frames' hotspot.
+    if (this.blobReadFrame++ % 15 === 0) {
+      if (this.blobPixels.length !== gw * gh * 4) this.blobPixels = new Uint8Array(gw * gh * 4);
+      renderer.readRenderTargetPixels(this.blobTarget, 0, 0, gw, gh, this.blobPixels);
+      let x0 = Infinity;
+      let y0 = Infinity;
+      let x1 = -Infinity;
+      let y1 = -Infinity;
+      for (let y = 0; y < gh; y++) {
+        for (let x = 0; x < gw; x++) {
+          if (this.blobPixels[(y * gw + x) * 4 + 1] < 128) continue;
+          x0 = Math.min(x0, x);
+          x1 = Math.max(x1, x + 1);
+          y0 = Math.min(y0, y);
+          y1 = Math.max(y1, y + 1);
+        }
+      }
+      this.blobHead = x1 > x0 ? { x: ax + (c0 + x0) * cell, y: ay + (r0 + y0) * cell, w: (x1 - x0) * cell, h: (y1 - y0) * cell } : null;
+    }
+    renderer.setRenderTarget(null);
+    this.quad.material = this.effectMaterial;
+    u.uRect.value.copy(rectWas);
+    u.uViewport.value.copy(viewportWas);
+  }
+
+  /**
+   * BLOBS' faces: the face mask over the effect's quad (one texel per CSS px), then a light and a
+   * heavy blur of it (separable Gaussians), for the effect to threshold.
+   */
+  private renderFaces(renderer: THREE.WebGLRenderer, rect: { x: number; y: number; w: number; h: number }, grow: number, q: BlobsParams) {
+    const u = this.uniforms;
+    const w = Math.min(2048, Math.ceil(rect.w + 2 * grow));
+    const h = Math.min(2048, Math.ceil(rect.h + 2 * grow));
+    const [mask, tmp, small, large] = this.faceTargets;
+    for (const t of this.faceTargets) if (t.width !== w || t.height !== h) t.setSize(w, h);
+    u.uFaceRect.value.set(rect.x - grow, rect.y - grow, w, h);
+    u.uFaceFacing.value = q.faceFacing;
+    u.uFaceEdge.value = q.faceEdge;
+    u.uFaceGapPx.value = q.faceGapPx;
+    const rectWas = u.uRect.value.clone();
+    const viewportWas = u.uViewport.value.clone();
+    u.uRect.value.set(0, 0, w, h);
+    u.uViewport.value.set(w, h);
+    const draw = (m: THREE.RawShaderMaterial, to: THREE.WebGLRenderTarget) => {
+      this.quad.material = m;
+      renderer.setRenderTarget(to);
+      renderer.render(this.overlay, this.overlayCam);
+    };
+    const blur = (from: THREE.WebGLRenderTarget, to: THREE.WebGLRenderTarget, sigma: number) => {
+      u.uBlurSigma.value = Math.max(0.01, sigma);
+      u.uBlurSrc.value = from.texture;
+      u.uBlurDir.value.set(1, 0);
+      draw(this.faceBlurMaterial, tmp);
+      u.uBlurSrc.value = tmp.texture;
+      u.uBlurDir.value.set(0, 1);
+      draw(this.faceBlurMaterial, to);
+    };
+    draw(this.faceMaskMaterial, mask);
+    blur(mask, small, q.faceRound);
+    blur(mask, large, Math.min(16, q.faceMeltBlur));
+    u.uFaceSmall.value = small.texture;
+    u.uFaceLarge.value = large.texture;
+    renderer.setRenderTarget(null);
+    this.quad.material = this.effectMaterial;
+    u.uRect.value.copy(rectWas);
+    u.uViewport.value.copy(viewportWas);
   }
 
   /** Takes the members off the effect layer and frees the GPU resources. */
@@ -1297,6 +1926,11 @@ export class HeadPixels {
     this.target.depthTexture?.dispose();
     this.target.dispose();
     this.statsTarget.dispose();
+    this.blobTarget.dispose();
+    this.blobMaskMaterial.dispose();
+    for (const t of this.faceTargets) t.dispose();
+    this.faceMaskMaterial.dispose();
+    this.faceBlurMaterial.dispose();
     for (const m of this.captureMats.values()) m.dispose();
     this.hidden.dispose();
     this.quad.geometry.dispose();
