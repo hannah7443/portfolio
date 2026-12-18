@@ -1,6 +1,6 @@
 "use client";
 
-import { Canvas, useFrame, useLoader } from "@react-three/fiber";
+import { Canvas, useFrame, useLoader, useThree } from "@react-three/fiber";
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
@@ -23,6 +23,7 @@ import {
   TONE_PRESETS,
   TONE_DARK_STOPS,
   type ToneParams,
+  type HeatParams,
   type ToneStop,
   type EffectKind,
   type EffectTarget,
@@ -65,6 +66,7 @@ function readParams() {
         ? { dither: { ...HEAD_PIXELS_DEFAULTS.dither, partPatterns: q.get("pp") === "1", ...(q.get("ground") === "black" ? { ditherGround: "black" as const, greenGround: "black" as const } : {}) } }
         : {}),
       ...(VIEWS.includes(q.get("view") as HeadPixelsView) ? { view: q.get("view") as HeadPixelsView } : {}),
+      ...(q.get("heat") === "1" ? { heat: { ...HEAD_PIXELS_DEFAULTS.heat, heatOn: true, heatView: q.get("hv") === "1" } } : {}),
       ...(q.get("tv") === "mapped" ? { tone: { ...HEAD_PIXELS_DEFAULTS.tone, toneView: "mapped" as const } } : {}),
       ...(q.get("melt") === "0"
         ? { blobs: { ...HEAD_PIXELS_DEFAULTS.blobs, melt: false }, blobPixel: { ...HEAD_PIXELS_DEFAULTS.blobPixel, melt: false } }
@@ -121,6 +123,30 @@ function Lily({
 function EffectPass({ root, params }: { root: THREE.Object3D; params: HeadPixelsParams }) {
   const [effect] = useState(() => new HeadPixels(root));
   useEffect(() => () => effect.dispose(), [effect]);
+  // The cursor for TONE's heat: hovering with a mouse; a finger while it touches.
+  const canvas = useThree((s) => s.gl.domElement);
+  useEffect(() => {
+    const at = (e: PointerEvent, active: boolean) => {
+      const r = canvas.getBoundingClientRect();
+      effect.setPointer(e.clientX - r.left, e.clientY - r.top, active);
+    };
+    const move = (e: PointerEvent) => at(e, e.pointerType === "mouse" || e.buttons > 0 || e.pressure > 0);
+    const down = (e: PointerEvent) => at(e, true);
+    const up = (e: PointerEvent) => at(e, e.pointerType === "mouse");
+    const leave = (e: PointerEvent) => at(e, false);
+    canvas.addEventListener("pointermove", move);
+    canvas.addEventListener("pointerdown", down);
+    canvas.addEventListener("pointerup", up);
+    canvas.addEventListener("pointercancel", leave);
+    canvas.addEventListener("pointerleave", leave);
+    return () => {
+      canvas.removeEventListener("pointermove", move);
+      canvas.removeEventListener("pointerdown", down);
+      canvas.removeEventListener("pointerup", up);
+      canvas.removeEventListener("pointercancel", leave);
+      canvas.removeEventListener("pointerleave", leave);
+    };
+  }, [canvas, effect]);
   useEffect(() => effect.setParams(params), [effect, params]);
   useFrame(({ gl, scene, camera, size }) => effect.render(gl, scene, camera as THREE.PerspectiveCamera, size), 1);
   return null;
@@ -199,6 +225,8 @@ export default function BloomLab() {
   const blobs = effect[blobKey];
   const setBlobs = (patch: Partial<BlobsParams>) => setEffect((e) => ({ ...e, [blobKey]: { ...e[blobKey], ...patch } }));
   const tone = effect.tone;
+  const heat = effect.heat;
+  const setHeat = (patch: Partial<HeatParams>) => setEffect((e) => ({ ...e, heat: { ...e.heat, ...patch } }));
   const setTone = (patch: Partial<ToneParams>) => setEffect((e) => ({ ...e, tone: { ...e.tone, ...patch } }));
   // Editing a stop makes the ramp custom.
   const setStops = (stops: ToneStop[]) => setTone({ stops, preset: "custom" });
@@ -532,6 +560,42 @@ export default function BloomLab() {
                   ).map(([k, min, max, step]) => (
                     <Slider key={k} label={k} min={min} max={max} step={step} value={tone[k]} onChange={(v) => setTone({ [k]: v })} />
                   ))}
+                  <span className="opacity-60 border-t border-white/20 pt-2">heat + swell (hover the flower)</span>
+                  {(["heatOn", "heatView"] as const).map((k) => (
+                    <label key={k} className="flex items-center justify-between">
+                      <span>{k === "heatView" ? "heatView (debug: heat in grey)" : k}</span>
+                      <input type="checkbox" checked={heat[k]} onChange={(e) => setHeat({ [k]: e.target.checked })} />
+                    </label>
+                  ))}
+                  <label className="flex items-center justify-between">
+                    <span>swellShape</span>
+                    <select className="bg-black" value={heat.swellShape} onChange={(e) => setHeat({ swellShape: e.target.value as HeatParams["swellShape"] })}>
+                      <option value="blob">blob</option>
+                      <option value="round">round</option>
+                    </select>
+                  </label>
+                  {(
+                    [
+                      ["heatDecay", 0, 6, 0.05],
+                      ["heatSpread", 0, 1, 0.01],
+                      ["heatRadius", 5, 150, 1],
+                      ["heatAmount", 0, 10, 0.1],
+                      ["mouseSmoothing", 0, 0.6, 0.01],
+                      ["blobThreshold", 0.01, 1, 0.01],
+                      ["blobMerge", 0, 1, 0.01],
+                      ["swellMerge", 0, 2, 0.01],
+                      ["swellDilate", 0, 2, 0.05],
+                      ["swellSag", 0, 2, 0.05],
+                      ["heatBrighten", 0, 0.5, 0.005],
+                      ["heatSwell", 0, 30, 0.5],
+                      ["heatSwellLight", 0, 1, 0.01],
+                    ] as const
+                  ).map(([k, min, max, step]) => (
+                    <Slider key={k} label={k} min={min} max={max} step={step} value={heat[k]} onChange={(v) => setHeat({ [k]: v })} />
+                  ))}
+                  <button type="button" className={button} onClick={() => void navigator.clipboard.writeText(JSON.stringify(heat, null, 2))}>
+                    copy heat params as JSON
+                  </button>
                   <span className="opacity-60 border-t border-white/20 pt-2">gradient map</span>
                   <label className="flex items-center justify-between">
                     <span>preset</span>

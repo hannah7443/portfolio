@@ -339,6 +339,35 @@ export type ToneParams = {
   darkStops: ToneStop[];
   darkTint: number;
 };
+/**
+ * TONE's heat + swell layer, on hover: a heat field the cursor paints (faded and spread over
+ * time), which warms the tone and, through BLOBS' melt field over the hot cells, swells it.
+ */
+export type HeatParams = {
+  heatOn: boolean;
+  /** Heat lost per second (exponential), and how much it spreads to its neighbours. */
+  heatDecay: number;
+  heatSpread: number;
+  /** The cursor's spot: size (CSS px) and heat added per second; how long the cursor's smoothing takes (s). */
+  heatRadius: number;
+  heatAmount: number;
+  mouseSmoothing: number;
+  /** A cell is in the swell's shape where the heat at its centre is above this. */
+  blobThreshold: number;
+  /** The shape's smooth-min at rest and in the swell (swellMerge > blobMerge), how far it swells (cells), and its sag (cells). */
+  blobMerge: number;
+  swellMerge: number;
+  swellDilate: number;
+  swellSag: number;
+  /** Warmth: the tone raised by heat × this, before the map. */
+  heatBrighten: number;
+  /** The bulge: sampling pushed outward by up to this (CSS px), and its slope in the light. */
+  heatSwell: number;
+  heatSwellLight: number;
+  swellShape: "blob" | "round";
+  /** Debug: the heat field in grey. */
+  heatView: boolean;
+};
 export type RampId = "petal" | "green" | "stalk" | "tip";
 /** A part's colours at the darkest and lightest step, "#rrggbb" (sRGB). */
 export type Ramp = { shadow: string; highlight: string };
@@ -391,6 +420,7 @@ export type HeadPixelsParams = {
   /** BLOB-PIXEL: the BLOBS shader with seams, so the flower reads as larger rectangles with gaps. */
   blobPixel: BlobsParams;
   tone: ToneParams;
+  heat: HeatParams;
   target: EffectTarget;
   view: HeadPixelsView;
 };
@@ -671,6 +701,24 @@ export const HEAD_PIXELS_DEFAULTS: HeadPixelsParams = {
     petalShadow: "#3a2440",
     petalShadowReach: 0.35,
   },
+  heat: {
+    heatOn: false,
+    heatDecay: 1.5,
+    heatSpread: 0.3,
+    heatRadius: 50,
+    heatAmount: 3,
+    mouseSmoothing: 0.12,
+    blobThreshold: 0.2,
+    blobMerge: 0.1,
+    swellMerge: 0.9,
+    swellDilate: 1,
+    swellSag: 0.5,
+    heatBrighten: 0.12,
+    heatSwell: 8,
+    heatSwellLight: 0.25,
+    swellShape: "blob",
+    heatView: false,
+  },
   target: "all",
   view: "final",
 };
@@ -716,6 +764,106 @@ void main() {
 
 /** The part IDs stored in the capture (colour alpha = (id + 0.5) / 8). */
 const PART = { petal: 0, stalk: 1, tip: 2, stem: 3, leaf: 4 } as const;
+
+/**
+ * BLOBS' field, shared by the BLOBS effect and TONE's heat swell: the per-cell mask lookup, the
+ * union of the on cells' rounded rectangles (smooth-min), and the melt over it. Needs PANEL_COMMON
+ * (noise3, uTime, uSeed) before it.
+ */
+const BLOB_FIELD_GLSL = /* glsl */ `
+uniform sampler2D uBlobCells; // per cell: r = on; texel (x, y) is cell uBlobOrigin + (x, y)
+uniform vec2 uBlobOrigin;
+uniform vec2 uBlobSize;
+uniform vec3 uHot;            // hotspot centre (CSS px) and amount
+uniform float uHotRadius;     // CSS px
+uniform float uCorner;
+uniform float uKRest;
+uniform float uKMelt;
+uniform float uDilateMax;
+uniform float uWobble;
+uniform float uWobbleFreq;
+uniform float uDripAmp;
+uniform float uDripFreq;
+uniform float uDripSpeed;
+uniform float uMeltPreview;
+uniform float uFlowerW;       // the flower's width on screen, CSS px (noise scales)
+uniform int uFaces;           // BLOBS: the model's own cube faces instead of the cell grid
+uniform sampler2D uFaceSmall; // the face mask, lightly blurred (the rounded union at rest)
+uniform sampler2D uFaceLarge; // and heavily blurred (the melt)
+uniform vec4 uFaceRect;       // the face textures' rect on screen (CSS px)
+uniform vec2 uGapBlock;  // the rectangles' size (cells), shared with the mask's gaps
+uniform float uSeam;     // the black seam between rectangles (cells)
+uniform int uShowCells;
+uniform int uShowHotspot;
+uniform int uShowField;
+bool blobOn(vec2 c) {
+  vec2 t = c - uBlobOrigin;
+  if (any(lessThan(t, vec2(0.0))) || any(greaterThanEqual(t, uBlobSize))) return false;
+  return texelFetch(uBlobCells, ivec2(t), 0).r > 0.5;
+}
+/** Polynomial smooth-min (BLOBS-FIX §4.2). */
+float sminP(float a, float b, float k) {
+  k = max(k, 1e-4);
+  float h = max(k - abs(a - b), 0.0) / k;
+  return min(a, b) - h * h * k * 0.25;
+}
+/** A box with its own radius per corner: r = (+x+y, +x−y, −x+y, −x−y). */
+float sdRoundBox4(vec2 p, vec2 b, vec4 r) {
+  r.xy = p.x > 0.0 ? r.xy : r.zw;
+  r.x = p.y > 0.0 ? r.x : r.y;
+  vec2 q = abs(p) - b + r.x;
+  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r.x;
+}
+/**
+ * The union of the on cells' rectangles around g (cells), as the archived panel built it: only the
+ * union's outer corners are rounded (a cell corner with neither neighbour on that side); the inner
+ * ones are filleted by the smooth-min.
+ */
+float blobField(vec2 g, float k) {
+  vec2 base = floor(g);
+  bool on[81];
+  for (int j = 0; j < 9; j++)
+    for (int i = 0; i < 9; i++) on[j * 9 + i] = blobOn(base + vec2(float(i - 4), float(j - 4)));
+  float d = 1e5;
+  for (int j = 1; j < 8; j++) {
+    for (int i = 1; i < 8; i++) {
+      if (!on[j * 9 + i]) continue;
+      bool r = on[j * 9 + i + 1];
+      bool l = on[j * 9 + i - 1];
+      bool u = on[(j + 1) * 9 + i];
+      bool dn = on[(j - 1) * 9 + i];
+      vec4 rad = vec4(r || u ? 0.0 : uCorner, r || dn ? 0.0 : uCorner, l || u ? 0.0 : uCorner, l || dn ? 0.0 : uCorner);
+      vec2 c = base + vec2(float(i - 4), float(j - 4));
+      // Each cell reaches halfway into any on neighbour, so shared edges sit deep inside the
+      // union (a bare overlap antialiases to grey seams at small cells): one box across, one box
+      // down, never both at once, which would also fill the corner of an off diagonal cell.
+      vec2 q = g - (c + 0.5);
+      float lx = l ? -1.0 : -0.5;
+      float hx = r ? 1.0 : 0.5;
+      float ly = dn ? -1.0 : -0.5;
+      float hy = u ? 1.0 : 0.5;
+      float across = sdRoundBox4(q - vec2(0.5 * (lx + hx), 0.0), vec2(0.5 * (hx - lx), 0.5), rad);
+      float down = sdRoundBox4(q - vec2(0.0, 0.5 * (ly + hy)), vec2(0.5, 0.5 * (hy - ly)), rad);
+      d = sminP(d, min(across, down), k);
+    }
+  }
+  // Cap at the neighbourhood's reach, so the field has no jumps where it changes.
+  return min(d, 3.0);
+}
+/**
+ * The BLOBS melt over the cell union at px (cell coords g), for melt amount h: the smooth-min
+ * widens, the shape swells (and lobes), and the shape sampled higher up hangs below lower edges.
+ */
+float blobMeltField(vec2 px, vec2 g, float h) {
+  float k = mix(uKRest, uKMelt, h);
+  float dl = uDilateMax * h + uWobble * h * noise3(vec3(px / uFlowerW * uWobbleFreq, uTime * 0.35 + uSeed));
+  float d = blobField(g, k) - dl;
+  // Screen-down is +y here: the shape sampled higher up, unioned in, hangs below lower edges.
+  float sag = uDripAmp * h * (0.6 + 0.4 * noise3(vec3(px.x / uFlowerW * uDripFreq, uTime * uDripSpeed, uSeed)));
+  if (sag > 0.01) d = sminP(d, blobField(g - vec2(0.0, sag), k) - dl, k);
+  return d;
+}
+`;
 
 const EFFECT_FRAG = /* glsl */ `
 ${PANEL_COMMON}
@@ -829,6 +977,12 @@ uniform float uStopPos[${TONE_MAX_STOPS}];
 uniform vec3 uStopCol[${TONE_MAX_STOPS}];
 uniform float uDarkTint;
 uniform vec4 uPetalShadow;  // sRGB colour, reach
+uniform int uHeatOn;        // the heat + swell layer
+uniform int uHeatDebug;     // show the heat field in grey
+uniform sampler2D uHeatTex; // over uCapRect, y up
+uniform sampler2D uSwellTex;
+uniform vec3 uHeatLook;     // brighten, swell (CSS px), swell light
+uniform vec3 uKeyDir;       // TONE's key light, view space
 uniform int uDarkStopCount;
 uniform float uDarkStopPos[${TONE_MAX_STOPS}];
 uniform vec3 uDarkStopCol[${TONE_MAX_STOPS}];
@@ -852,85 +1006,7 @@ vec3 gradientMap(float t) {
 }
 #endif
 #ifdef EFFECT_BLOBS
-uniform sampler2D uBlobCells; // per cell: r = on; texel (x, y) is cell uBlobOrigin + (x, y)
-uniform vec2 uBlobOrigin;
-uniform vec2 uBlobSize;
-uniform vec3 uHot;            // hotspot centre (CSS px) and amount
-uniform float uHotRadius;     // CSS px
-uniform float uCorner;
-uniform float uKRest;
-uniform float uKMelt;
-uniform float uDilateMax;
-uniform float uWobble;
-uniform float uWobbleFreq;
-uniform float uDripAmp;
-uniform float uDripFreq;
-uniform float uDripSpeed;
-uniform float uMeltPreview;
-uniform float uFlowerW;       // the flower's width on screen, CSS px (noise scales)
-uniform int uFaces;           // BLOBS: the model's own cube faces instead of the cell grid
-uniform sampler2D uFaceSmall; // the face mask, lightly blurred (the rounded union at rest)
-uniform sampler2D uFaceLarge; // and heavily blurred (the melt)
-uniform vec4 uFaceRect;       // the face textures' rect on screen (CSS px)
-uniform vec2 uGapBlock;  // the rectangles' size (cells), shared with the mask's gaps
-uniform float uSeam;     // the black seam between rectangles (cells)
-uniform int uShowCells;
-uniform int uShowHotspot;
-uniform int uShowField;
-bool blobOn(vec2 c) {
-  vec2 t = c - uBlobOrigin;
-  if (any(lessThan(t, vec2(0.0))) || any(greaterThanEqual(t, uBlobSize))) return false;
-  return texelFetch(uBlobCells, ivec2(t), 0).r > 0.5;
-}
-/** Polynomial smooth-min (BLOBS-FIX §4.2). */
-float sminP(float a, float b, float k) {
-  k = max(k, 1e-4);
-  float h = max(k - abs(a - b), 0.0) / k;
-  return min(a, b) - h * h * k * 0.25;
-}
-/** A box with its own radius per corner: r = (+x+y, +x−y, −x+y, −x−y). */
-float sdRoundBox4(vec2 p, vec2 b, vec4 r) {
-  r.xy = p.x > 0.0 ? r.xy : r.zw;
-  r.x = p.y > 0.0 ? r.x : r.y;
-  vec2 q = abs(p) - b + r.x;
-  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r.x;
-}
-/**
- * The union of the on cells' rectangles around g (cells), as the archived panel built it: only the
- * union's outer corners are rounded (a cell corner with neither neighbour on that side); the inner
- * ones are filleted by the smooth-min.
- */
-float blobField(vec2 g, float k) {
-  vec2 base = floor(g);
-  bool on[81];
-  for (int j = 0; j < 9; j++)
-    for (int i = 0; i < 9; i++) on[j * 9 + i] = blobOn(base + vec2(float(i - 4), float(j - 4)));
-  float d = 1e5;
-  for (int j = 1; j < 8; j++) {
-    for (int i = 1; i < 8; i++) {
-      if (!on[j * 9 + i]) continue;
-      bool r = on[j * 9 + i + 1];
-      bool l = on[j * 9 + i - 1];
-      bool u = on[(j + 1) * 9 + i];
-      bool dn = on[(j - 1) * 9 + i];
-      vec4 rad = vec4(r || u ? 0.0 : uCorner, r || dn ? 0.0 : uCorner, l || u ? 0.0 : uCorner, l || dn ? 0.0 : uCorner);
-      vec2 c = base + vec2(float(i - 4), float(j - 4));
-      // Each cell reaches halfway into any on neighbour, so shared edges sit deep inside the
-      // union (a bare overlap antialiases to grey seams at small cells): one box across, one box
-      // down, never both at once, which would also fill the corner of an off diagonal cell.
-      vec2 q = g - (c + 0.5);
-      float lx = l ? -1.0 : -0.5;
-      float hx = r ? 1.0 : 0.5;
-      float ly = dn ? -1.0 : -0.5;
-      float hy = u ? 1.0 : 0.5;
-      float across = sdRoundBox4(q - vec2(0.5 * (lx + hx), 0.0), vec2(0.5 * (hx - lx), 0.5), rad);
-      float down = sdRoundBox4(q - vec2(0.0, 0.5 * (ly + hy)), vec2(0.5, 0.5 * (hy - ly)), rad);
-      d = sminP(d, min(across, down), k);
-    }
-  }
-  // Cap at the neighbourhood's reach, so the field has no jumps where it changes.
-  return min(d, 3.0);
-}
+${BLOB_FIELD_GLSL}
 #endif
 uniform vec2 uStatsOrigin; // STATS: the first cell, and every uStatsStride-th one after it
 uniform float uStatsStride;
@@ -998,7 +1074,30 @@ void main() {
   // The tone image (built in passes, see TONE_PASS_FRAG), grain last, then the gradient map on its
   // Rec. 709 luminance. The silhouette is the capture's, per pixel; transparent outside it.
   {
-    vec2 c = toCapture(px);
+    // Heat + swell: the swell's slope pushes the sampling position outward (the bulge) and tilts
+    // its light; the heat warms the tone. Off, or cold, this is the plain flower.
+    vec2 pxS = px;
+    float heat = 0.0;
+    float swellLight = 0.0;
+    if (uHeatOn == 1) {
+      vec2 hu = cap((px - uCapRect.xy) / uCapRect.zw);
+      heat = texture(uHeatTex, hu).r;
+      vec2 e = 1.0 / vec2(textureSize(uSwellTex, 0));
+      float H = texture(uSwellTex, hu).r;
+      // The slope, per CSS px, screen-down y.
+      vec2 G = vec2(
+        (texture(uSwellTex, hu + vec2(e.x, 0.0)).r - texture(uSwellTex, hu - vec2(e.x, 0.0)).r) / (2.0 * e.x * uCapRect.z),
+        -(texture(uSwellTex, hu + vec2(0.0, e.y)).r - texture(uSwellTex, hu - vec2(0.0, e.y)).r) / (2.0 * e.y * uCapRect.w));
+      pxS = px + G / max(length(G), 0.02) * uHeatLook.y * H;
+      // The bulge's light: its sides tilt outward (downhill), toward or away from the key light.
+      swellLight = uHeatLook.z * clamp(dot(-G * 12.0, normalize(vec2(uKeyDir.x, -uKeyDir.y) + 1e-5)), -1.0, 1.0);
+      if (uHeatDebug == 1) {
+        if (isBg(toCapture(px))) discard;
+        fragColor = vec4(vec3(heat), 1.0);
+        return;
+      }
+    }
+    vec2 c = toCapture(pxS);
     if (isBg(c)) discard;
     float t = texture(uToneTex, cap(c)).r;
     vec2 gp = floor(px / max(uGrainSize, 0.5));
@@ -1006,6 +1105,8 @@ void main() {
     t = clamp(dot(vec3(t), vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
     // Levels, just before the map.
     t = pow(clamp((t - uToneLevels.x) / max(uToneLevels.y - uToneLevels.x, 1e-3), 0.0, 1.0), uToneLevels.z);
+    // Warm: hot areas up toward the hot end of the ramp; the swell's lit and shaded sides.
+    if (uHeatOn == 1) t = clamp(t + heat * uHeatLook.x + swellLight, 0.0, 1.0);
     vec3 col = vec3(t);
     if (uToneGrey == 0) {
       col = gradientMap(t);
@@ -1050,12 +1151,7 @@ void main() {
       fragColor = col;
       return;
     }
-    float k = mix(uKRest, uKMelt, h);
-    float dl = uDilateMax * h + uWobble * h * noise3(vec3(px / uFlowerW * uWobbleFreq, uTime * 0.35 + uSeed));
-    float d = blobField(g, k) - dl;
-    // Screen-down is +y here: the shape sampled higher up, unioned in, hangs below lower edges.
-    float sag = uDripAmp * h * (0.6 + 0.4 * noise3(vec3(px.x / uFlowerW * uDripFreq, uTime * uDripSpeed, uSeed)));
-    if (sag > 0.01) d = sminP(d, blobField(g - vec2(0.0, sag), k) - dl, k);
+    float d = blobMeltField(px, g, h);
     // Seams: the union cut along the gaps' block grid, so it reads as separate larger rectangles
     // (each gap a missing one). The melt closes them.
     float seam = uSeam * (1.0 - h);
@@ -1311,6 +1407,9 @@ uniform float uMaskThreshold;
 uniform vec2 uGapBlock;      // the gaps' rectangle, in cells
 uniform float uGapContrast;  // a block this much darker than the flower round it is a gap
 uniform float uGapNoise;
+uniform int uBlobMaskSource;  // 0: the flower (coverage × shade); 1: TONE's heat (on above uBlobThreshold)
+uniform sampler2D uHeatTex;   // over uCapRect, y up
+uniform float uBlobThreshold;
 vec2 toCapture(vec2 px) { return (px - uCapRect.xy) / uCapRect.zw; }
 float lightAt(vec2 c) {
   vec3 N = normalize(texture(uNormal, cap(c)).xyz * 2.0 - 1.0);
@@ -1335,6 +1434,13 @@ vec2 blockLight(vec2 b) {
 }
 void main() {
   vec2 cell = uBlobOrigin + floor(gl_FragCoord.xy);
+  if (uBlobMaskSource == 1) {
+    // The heat at the cell's centre, inside the flower.
+    vec2 c = toCapture(uAnchor + (cell + 0.5) * uCellPx);
+    bool hot = !isBg(c) && texture(uHeatTex, cap(c)).r > uBlobThreshold;
+    fragColor = vec4(hot ? 1.0 : 0.0, 0.0, 0.0, 1.0);
+    return;
+  }
   float covered = 0.0;
   float sum = 0.0;
   float head = 0.0;
@@ -1723,6 +1829,73 @@ void main() {
   fragColor = vec4(clamp(t, 0.0, 1.0), 1.0, d0, part);
 }
 `;
+// --- TONE's heat and swell --------------------------------------------------------------------
+
+/** The heat field's resolution (texels a side), over the capture's rect. */
+const HEAT_RES = 256;
+/**
+ * The heat, one step: last frame's (re-placed if the bounds moved), spread a little to its
+ * neighbours, faded, plus a soft spot at the cursor; nothing outside the flower.
+ */
+const HEAT_FRAG = /* glsl */ `
+${PANEL_COMMON}
+uniform vec4 uCapRect;
+uniform sampler2D uHeatPrev;
+uniform vec4 uHeatPrevRect;   // last frame's rect (CSS px)
+uniform vec4 uHeatSpot;       // cursor (CSS px), radius (CSS px), amount to add this frame
+uniform float uHeatFade;      // this frame's fade multiplier
+uniform float uHeatSpread;    // this frame's share taken from the neighbours
+vec2 toCapture(vec2 px) { return (px - uCapRect.xy) / uCapRect.zw; }
+void main() {
+  vec2 uv = gl_FragCoord.xy / ${HEAT_RES}.0;
+  vec2 px = uCapRect.xy + vec2(uv.x, 1.0 - uv.y) * uCapRect.zw;
+  vec2 pu = (px - uHeatPrevRect.xy) / uHeatPrevRect.zw;
+  float h = 0.0;
+  if (all(greaterThanEqual(pu, vec2(0.0))) && all(lessThanEqual(pu, vec2(1.0)))) {
+    vec2 tu = cap(pu);
+    float e = 1.0 / ${HEAT_RES}.0;
+    float c = texture(uHeatPrev, tu).r;
+    float nb = 0.25 * (texture(uHeatPrev, tu + vec2(e, 0.0)).r + texture(uHeatPrev, tu - vec2(e, 0.0)).r + texture(uHeatPrev, tu + vec2(0.0, e)).r + texture(uHeatPrev, tu - vec2(0.0, e)).r);
+    h = mix(c, nb, uHeatSpread);
+  }
+  h *= uHeatFade;
+  float d = distance(px, uHeatSpot.xy);
+  float r = max(uHeatSpot.z, 1.0) * 0.5;
+  h += uHeatSpot.w * exp(-0.5 * d * d / (r * r));
+  if (isBg(toCapture(px))) h = 0.0;
+  fragColor = vec4(clamp(h, 0.0, 1.0), 0.0, 0.0, 1.0);
+}
+`;
+/**
+ * The swell's height (0–1) over the capture's rect: BLOBS' melt field over the heat-driven cell mask
+ * (melt hotspot at the cursor), softened, and faded with the heat so it goes back to nothing; or,
+ * for comparison, round (the heat itself).
+ */
+const SWELL_FRAG = /* glsl */ `
+${PANEL_COMMON}
+uniform vec4 uCapRect;
+uniform vec2 uAnchor;
+uniform float uCellPx;
+uniform sampler2D uHeatTex;
+uniform vec2 uSwellSize;      // this target, texels
+uniform float uBlobThreshold;
+uniform int uSwellRound;
+${BLOB_FIELD_GLSL}
+void main() {
+  vec2 uv = gl_FragCoord.xy / uSwellSize;
+  vec2 px = uCapRect.xy + vec2(uv.x, 1.0 - uv.y) * uCapRect.zw;
+  float heat = texture(uHeatTex, cap((px - uCapRect.xy) / uCapRect.zw)).r;
+  float H;
+  if (uSwellRound == 1) H = smoothstep(0.0, 1.0, clamp(heat / max(2.0 * uBlobThreshold, 1e-3), 0.0, 1.0));
+  else {
+    float h = uHot.z * smoothstep(uHotRadius, 0.0, distance(px, uHot.xy));
+    float d = blobMeltField(px, (px - uAnchor) / uCellPx, h);
+    H = (1.0 - smoothstep(-1.0, 0.35, d)) * clamp(heat / max(2.0 * uBlobThreshold, 1e-3), 0.0, 1.0);
+  }
+  fragColor = vec4(H, 0.0, 0.0, 1.0);
+}
+`;
+
 /** BLOBS' mask: at most this many cells a side. */
 const MAX_BLOB_CELLS = 256;
 /** Cells of margin round the flower's bounds for BLOBS (swelling and drips reach past it). */
@@ -1807,6 +1980,24 @@ export class HeadPixels {
   private readonly toneBlurMaterial: THREE.RawShaderMaterial;
   private readonly tonePassMaterial: THREE.RawShaderMaterial;
   private readonly headBox = new THREE.Box3();
+  /** TONE's heat: ping-pong fields over the capture's rect, the swell's height and its blur scratch, the swell's cell mask. */
+  private readonly heatTargets = [0, 1].map(
+    () => new THREE.WebGLRenderTarget(HEAT_RES, HEAT_RES, { type: THREE.HalfFloatType, depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false }),
+  );
+  private readonly swellTargets = [0, 1].map(
+    () => new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false }),
+  );
+  private readonly swellCells = new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false });
+  private readonly heatMaterial: THREE.RawShaderMaterial;
+  private readonly swellMaterial: THREE.RawShaderMaterial;
+  private heatIndex = 0;
+  private heatRect: THREE.Vector4 | null = null;
+  private heatClock = 0;
+  /** The cursor (CSS px, over the canvas) and whether it's over it (a finger: while touching); smoothed. */
+  private readonly pointer = { x: 0, y: 0, active: false };
+  private readonly pointerSmooth = new THREE.Vector2();
+  private pointerFresh = true;
+  private hotAmount = 0;
   /** TONE's cast shadows: the key light's orthographic camera, its depth map, and a depth-only material. */
   private readonly shadowCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
   private readonly shadowTarget = (() => {
@@ -1927,6 +2118,20 @@ export class HeadPixels {
       uFaceShading: { value: 0 },
       uCentreSoften: { value: new THREE.Vector2(0, 0.5) },
       uFacetMix: { value: 0 },
+      uHeatOn: { value: 0 },
+      uHeatDebug: { value: 0 },
+      uHeatTex: { value: null as THREE.Texture | null },
+      uSwellTex: { value: null as THREE.Texture | null },
+      uHeatLook: { value: new THREE.Vector3() },
+      uHeatPrev: { value: null as THREE.Texture | null },
+      uHeatPrevRect: { value: new THREE.Vector4(0, 0, 1, 1) },
+      uHeatSpot: { value: new THREE.Vector4() },
+      uHeatFade: { value: 1 },
+      uHeatSpread: { value: 0 },
+      uSwellSize: { value: new THREE.Vector2(1, 1) },
+      uSwellRound: { value: 0 },
+      uBlobMaskSource: { value: 0 },
+      uBlobThreshold: { value: 0.2 },
       uHighlight: { value: new THREE.Vector2(0, 0.5) },
       uShadowMap: { value: null as THREE.Texture | null },
       uShadowMat: { value: new THREE.Matrix4() },
@@ -2050,6 +2255,8 @@ export class HeadPixels {
     this.toneDepthMaterial = pass(TONE_DEPTH_FRAG);
     this.toneBlurMaterial = pass(TONE_BLUR_FRAG);
     this.tonePassMaterial = pass(TONE_PASS_FRAG);
+    this.heatMaterial = pass(HEAT_FRAG);
+    this.swellMaterial = pass(SWELL_FRAG);
     this.effectMaterial = material;
     this.quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
     this.quad.frustumCulled = false;
@@ -2073,6 +2280,13 @@ export class HeadPixels {
       this.effectMaterials.set(kind, m);
     }
     return m;
+  }
+
+  /** The cursor over the canvas (CSS px from its top left), and whether it's there (a finger: while touching). */
+  setPointer(x: number, y: number, active: boolean) {
+    this.pointer.x = x;
+    this.pointer.y = y;
+    this.pointer.active = active;
   }
 
   setParams(params: Partial<HeadPixelsParams>) {
@@ -2359,7 +2573,10 @@ export class HeadPixels {
     } else this.range = null;
 
     if (isBlobKind(p.effect)) this.updateBlobs(renderer, rect, ax, ay, cell, grow);
-    if (p.effect === "tone") this.updateTone(renderer, scene, camera, rect, size, ax, ay);
+    if (p.effect === "tone") {
+      this.updateTone(renderer, scene, camera, rect, size, ax, ay);
+      this.updateHeat(renderer, rect, ax, ay, Math.max(1, p.cellSize));
+    }
 
     // 4. The effect.
     const autoClear = renderer.autoClear;
@@ -2657,6 +2874,115 @@ export class HeadPixels {
     u.uViewport.value.copy(viewportWas);
   }
 
+  /**
+   * TONE's heat + swell, each frame: the smoothed cursor; the heat field (faded by time, spread,
+   * a spot at the cursor, only on the flower); BLOBS' cell mask from the heat and its melt field
+   * with the hotspot at the cursor, as the swell's height. Off (or reduced motion): nothing.
+   */
+  private updateHeat(renderer: THREE.WebGLRenderer, rect: { x: number; y: number; w: number; h: number }, ax: number, ay: number, cell: number) {
+    const q = this.params.heat;
+    const u = this.uniforms;
+    const now = performance.now() / 1000;
+    const dt = this.heatClock ? Math.min(0.1, now - this.heatClock) : 0;
+    this.heatClock = now;
+    u.uHeatDebug.value = q?.heatView ? 1 : 0;
+    if (!q?.heatOn || this.reducedMotion) {
+      u.uHeatOn.value = 0;
+      this.heatRect = null;
+      this.hotAmount = 0;
+      this.pointerFresh = true;
+      return;
+    }
+    u.uHeatOn.value = 1;
+
+    // The cursor, smoothed (time-based); snapped on arrival.
+    const ptr = this.pointer;
+    if (ptr.active && this.pointerFresh) this.pointerSmooth.set(ptr.x, ptr.y);
+    this.pointerFresh = !ptr.active;
+    const follow = 1 - Math.exp(-dt / Math.max(0.005, q.mouseSmoothing));
+    if (ptr.active) this.pointerSmooth.lerp(new THREE.Vector2(ptr.x, ptr.y), follow);
+    const fade = Math.exp(-Math.max(0, q.heatDecay) * dt);
+    this.hotAmount = ptr.active ? 1 - (1 - this.hotAmount) * (1 - follow) : this.hotAmount * fade;
+
+    const rectWas = u.uRect.value.clone();
+    const viewportWas = u.uViewport.value.clone();
+    const draw = (m: THREE.RawShaderMaterial, to: THREE.WebGLRenderTarget, w: number, h: number) => {
+      u.uRect.value.set(0, 0, w, h);
+      u.uViewport.value.set(w, h);
+      this.quad.material = m;
+      renderer.setRenderTarget(to);
+      renderer.render(this.overlay, this.overlayCam);
+    };
+
+    // 1. Heat: last frame's, re-placed onto this frame's rect (none on the first frame).
+    const [prev, next] = this.heatIndex === 0 ? this.heatTargets : [this.heatTargets[1], this.heatTargets[0]];
+    if (!this.heatRect) {
+      renderer.setRenderTarget(prev);
+      renderer.clear(true, false, false);
+      this.heatRect = new THREE.Vector4(rect.x, rect.y, rect.w, rect.h);
+    }
+    u.uHeatPrev.value = prev.texture;
+    u.uHeatPrevRect.value.copy(this.heatRect);
+    u.uHeatFade.value = fade;
+    u.uHeatSpread.value = THREE.MathUtils.clamp(q.heatSpread * dt * 30, 0, 1);
+    u.uHeatSpot.value.set(this.pointerSmooth.x, this.pointerSmooth.y, q.heatRadius, ptr.active ? q.heatAmount * dt : 0);
+    draw(this.heatMaterial, next, HEAT_RES, HEAT_RES);
+    this.heatRect.set(rect.x, rect.y, rect.w, rect.h);
+    this.heatIndex = 1 - this.heatIndex;
+    u.uHeatTex.value = next.texture;
+
+    // 2. The swell's cells: BLOBS' mask, from the heat.
+    const c0 = Math.floor((rect.x - ax) / cell) - BLOB_MARGIN;
+    const r0 = Math.floor((rect.y - ay) / cell) - BLOB_MARGIN;
+    const gw = Math.min(MAX_BLOB_CELLS, Math.ceil((rect.x + rect.w - ax) / cell) + BLOB_MARGIN - c0);
+    const gh = Math.min(MAX_BLOB_CELLS, Math.ceil((rect.y + rect.h - ay) / cell) + BLOB_MARGIN - r0);
+    if (this.swellCells.width !== gw || this.swellCells.height !== gh) this.swellCells.setSize(gw, gh);
+    u.uBlobOrigin.value.set(c0, r0);
+    u.uBlobSize.value.set(gw, gh);
+    u.uBlobMaskSource.value = 1;
+    u.uBlobThreshold.value = q.blobThreshold;
+    draw(this.blobMaskMaterial, this.swellCells, gw, gh);
+    u.uBlobMaskSource.value = 0;
+
+    // 3. The swell's height: BLOBS' melt over those cells, its hotspot the smoothed cursor.
+    u.uBlobCells.value = this.swellCells.texture;
+    u.uCorner.value = 0.14;
+    u.uKRest.value = q.blobMerge;
+    u.uKMelt.value = q.swellMerge;
+    u.uDilateMax.value = q.swellDilate;
+    u.uWobble.value = 0.2;
+    u.uWobbleFreq.value = 1.6;
+    u.uDripAmp.value = q.swellSag;
+    u.uDripFreq.value = 3;
+    u.uDripSpeed.value = 0.4;
+    u.uFlowerW.value = Math.max(1, rect.w);
+    u.uHot.value.set(this.pointerSmooth.x, this.pointerSmooth.y, this.hotAmount);
+    u.uHotRadius.value = q.heatRadius * 1.5;
+    u.uSwellRound.value = q.swellShape === "round" ? 1 : 0;
+    const sw = Math.max(1, Math.min(1024, Math.ceil(rect.w / 2)));
+    const sh = Math.max(1, Math.min(1024, Math.ceil(rect.h / 2)));
+    for (const t of this.swellTargets) if (t.width !== sw || t.height !== sh) t.setSize(sw, sh);
+    u.uSwellSize.value.set(sw, sh);
+    const [sA, sB] = this.swellTargets;
+    draw(this.swellMaterial, sA, sw, sh);
+    // Softened (the face blur, 2 texels = 4 CSS px).
+    u.uBlurSigma.value = 2;
+    u.uBlurSrc.value = sA.texture;
+    u.uBlurDir.value.set(1, 0);
+    draw(this.faceBlurMaterial, sB, sw, sh);
+    u.uBlurSrc.value = sB.texture;
+    u.uBlurDir.value.set(0, 1);
+    draw(this.faceBlurMaterial, sA, sw, sh);
+    u.uBlobCells.value = this.blobTarget.texture;
+    u.uSwellTex.value = sA.texture;
+    u.uHeatLook.value.set(q.heatBrighten, q.heatSwell, q.heatSwellLight);
+
+    renderer.setRenderTarget(null);
+    this.quad.material = this.effectMaterial;
+    u.uRect.value.copy(rectWas);
+    u.uViewport.value.copy(viewportWas);
+  }
+
   /** Takes the members off the effect layer and frees the GPU resources. */
   dispose() {
     for (const { mesh } of this.members) mesh.layers.disable(EFFECT_LAYER);
@@ -2676,6 +3002,10 @@ export class HeadPixels {
     this.faceBlurMaterial.dispose();
     for (const t of [...this.toneDepthTargets, ...this.toneTargets]) t.dispose();
     this.toneDepthMaterial.dispose();
+    for (const t of [...this.heatTargets, ...this.swellTargets, this.swellCells]) t.dispose();
+    this.heatMaterial.dispose();
+    this.swellMaterial.dispose();
+    this.heatRect = null;
     this.shadowTarget.depthTexture?.dispose();
     this.shadowTarget.dispose();
     this.shadowDepthMaterial.dispose();
