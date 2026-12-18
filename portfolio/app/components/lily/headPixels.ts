@@ -31,8 +31,8 @@ export type EffectTarget = "head" | "all";
 
 export type ColourMode = "mono" | "parts";
 /** Which effect draws the flower. Every one uses the same capture, cell grid, light and tones. */
-export type EffectKind = "pixels" | "dither" | "dots" | "blobs" | "blob-pixel";
-export const EFFECT_KINDS: EffectKind[] = ["pixels", "dither", "dots", "blobs", "blob-pixel"];
+export type EffectKind = "pixels" | "dither" | "dots" | "blobs" | "blob-pixel" | "tone";
+export const EFFECT_KINDS: EffectKind[] = ["pixels", "dither", "dots", "blobs", "blob-pixel", "tone"];
 /** The BLOBS family: BLOB-PIXEL is BLOBS with its own settings (seams between larger rectangles). */
 const isBlobKind = (k: EffectKind) => k === "blobs" || k === "blob-pixel";
 
@@ -218,11 +218,126 @@ export type BlobsParams = {
   dripAmp: number;
   dripFreq: number;
   dripSpeed: number;
+  /** The travelling melt on/off (off = the shape holds still at rest). */
+  melt: boolean;
   /** Forces the melt everywhere (0–1), for tuning. */
   meltPreview: number;
   showCells: boolean;
   showHotspot: boolean;
   showField: boolean;
+};
+/** A gradient-map stop: position 0–1 along the tone, colour "#rrggbb" (sRGB). */
+export type ToneStop = { pos: number; color: string };
+/** TONE's gradient maps. `hannah-figma`: the Figma Portfolio file, node 1343-679. */
+export const TONE_PRESETS: Record<string, ToneStop[]> = {
+  "hannah-figma": [
+    { pos: 0, color: "#000000" },
+    { pos: 0.15, color: "#000000" },
+    { pos: 0.57, color: "#fbaea6" },
+    { pos: 0.66, color: "#fcc1a2" },
+    { pos: 0.72, color: "#fd7977" },
+    { pos: 0.83, color: "#8c6a73" },
+    { pos: 0.86, color: "#839275" },
+    { pos: 0.89, color: "#d5b46d" },
+    { pos: 0.98, color: "#c18e97" },
+    { pos: 1, color: "#c18e97" },
+  ],
+  earthy: [
+    { pos: 0, color: "#1b1d12" },
+    { pos: 0.15, color: "#2a2e18" },
+    { pos: 0.4, color: "#4d5a2a" },
+    { pos: 0.62, color: "#7b8540" },
+    { pos: 0.8, color: "#c4923a" },
+    { pos: 1, color: "#f4e7c9" },
+  ],
+};
+export const TONE_MAX_STOPS = 12;
+/** The dark parts' ramp (stamens, stem, leaves), tuned in the lab: near-black, then the main ramp's pink, mauve and gold, into a dark green-grey. */
+export const TONE_DARK_STOPS: ToneStop[] = [
+  { pos: 0, color: "#05060c" },
+  { pos: 0.1, color: "#fbb1a5" },
+  { pos: 0.2, color: "#815f68" },
+  { pos: 0.3, color: "#d6b46d" },
+  { pos: 0.45, color: "#2f3732" },
+  { pos: 1, color: "#7a9474" },
+];
+/**
+ * TONE: a smooth greyscale "tone image" of the flower, built from the capture, then (optionally)
+ * gradient-mapped. Lengths in CSS px, angles in degrees.
+ */
+export type ToneParams = {
+  /** grey: the tone image; mapped: through the gradient map. */
+  toneView: "grey" | "mapped";
+  /** Blur of the depth the normals are computed from (0 = the voxel faces). */
+  normalBlur: number;
+  /** The key light (its own, not the cells' light): azimuth round the stem, elevation, and how much it shades (0 = flat). */
+  keyAzimuth: number;
+  keyElevation: number;
+  keyStrength: number;
+  /**
+   * Local lighting: each surface's light measured against its own overall angle (the normal over
+   * localScale px), so every petal gets the same spread of light around localCentre, not one even
+   * tone (0 = the plain key light). localGain scales the spread.
+   */
+  localLight: number;
+  localScale: number;
+  localCentre: number;
+  localGain: number;
+  /** Cast shadows from the key light (shadow-mapped, soft PCF edges): on, how dark, how soft (shadow-map texels). */
+  shadowsOn: boolean;
+  shadowStrength: number;
+  shadowSoftness: number;
+  /** Each voxel face's own light blended in (tops light, sides mid, undersides dark). */
+  facetMix: number;
+  /** A broad, matte highlight from the key light, per face: how bright, how broad (0 tight … 1 broad). */
+  highlightStrength: number;
+  highlightSize: number;
+  /** Darker toward the head's base where it meets the stem (the throat); how far (share of the head's radius). */
+  throatDarken: number;
+  throatRadius: number;
+  /** A second, wide-range AO (CSS px; 0 = off), for deep areas; uses aoStrength. */
+  aoLargeRadius: number;
+  /** Petals near the head's centre (the stamens' base): the key light's shading faded out by centreSoften, within centreRadius (share of the head's reach), with a soft falloff. */
+  centreSoften: number;
+  centreRadius: number;
+  /** How much of each cube face's own flat normal is in the light, so the rectangles read through the shading (0 = smooth only). */
+  faceShading: number;
+  /** normalBlur and the AO: depth step (share of the capture's depth range) above which they don't blur or sample across; nor across parts. */
+  depthEdgeThreshold: number;
+  /** Brightens silhouettes and edges over something farther back, within rimWidth. */
+  rimStrength: number;
+  rimWidth: number;
+  /** Screen-space ambient occlusion: creases and the throat darken. */
+  aoStrength: number;
+  aoRadius: number;
+  /** Petals: darker toward the flower's centre, lighter toward their tips. */
+  petalGradient: number;
+  /** How much the base colour's brightness sets the tone (stamens vs petals). */
+  albedoWeight: number;
+  /** Before the map: a gain, and contrast about mid-grey. */
+  exposure: number;
+  contrast: number;
+  /** The stamens' (stalks and tips) and the stem's tone, as a share of what the lighting gives them (1 = as lit, lower = darker). */
+  stamenTone: number;
+  stemTone: number;
+  leafTone: number;
+  /** Levels, just before the map: toneMin … toneMax spread over the full ramp, with gamma. */
+  toneMin: number;
+  toneMax: number;
+  toneGamma: number;
+  /** Edge-preserving smoothing of the tone (the silhouette and depth steps stay sharp). */
+  toneBlur: number;
+  /** Fine noise, added last (before the map), slightly animated. */
+  grainAmount: number;
+  grainSize: number;
+  preset: string;
+  stops: ToneStop[];
+  /** Petals: where the map gives black or near it, this dark colour instead, fading out as the mapped colour's brightness reaches petalShadowReach. */
+  petalShadow: string;
+  petalShadowReach: number;
+  /** The dark parts (stamens, stem, leaves): their own ramp of deep blues, purples and greens, blended over the main map by darkTint (0 = the main ramp only). */
+  darkStops: ToneStop[];
+  darkTint: number;
 };
 export type RampId = "petal" | "green" | "stalk" | "tip";
 /** A part's colours at the darkest and lightest step, "#rrggbb" (sRGB). */
@@ -275,6 +390,7 @@ export type HeadPixelsParams = {
   blobs: BlobsParams;
   /** BLOB-PIXEL: the BLOBS shader with seams, so the flower reads as larger rectangles with gaps. */
   blobPixel: BlobsParams;
+  tone: ToneParams;
   target: EffectTarget;
   view: HeadPixelsView;
 };
@@ -460,6 +576,7 @@ export const HEAD_PIXELS_DEFAULTS: HeadPixelsParams = {
     dripAmp: 1.2,
     dripFreq: 3,
     dripSpeed: 0.4,
+    melt: true,
     meltPreview: 0,
     showCells: false,
     showHotspot: false,
@@ -490,10 +607,69 @@ export const HEAD_PIXELS_DEFAULTS: HeadPixelsParams = {
     dripAmp: 1.2,
     dripFreq: 3,
     dripSpeed: 0.4,
+    melt: true,
     meltPreview: 0,
     showCells: false,
     showHotspot: false,
     showField: false,
+  },
+  tone: {
+    toneView: "mapped",
+    normalBlur: 6,
+    keyAzimuth: 30,
+    keyElevation: 40,
+    keyStrength: 0.8,
+    depthEdgeThreshold: 0.02,
+    localLight: 0.6,
+    localScale: 30,
+    localCentre: 0.85,
+    localGain: 3,
+    faceShading: 0.45,
+    centreSoften: 0.8,
+    centreRadius: 0.5,
+    shadowsOn: true,
+    shadowStrength: 0.6,
+    shadowSoftness: 4,
+    facetMix: 0.79,
+    highlightStrength: 0.09,
+    highlightSize: 0.6,
+    throatDarken: 0.11,
+    throatRadius: 0.5,
+    aoLargeRadius: 0,
+    rimStrength: 0.3,
+    rimWidth: 4,
+    aoStrength: 0.7,
+    aoRadius: 12,
+    petalGradient: 0.4,
+    albedoWeight: 0.4,
+    exposure: 1,
+    contrast: 1,
+    stamenTone: 0.35,
+    stemTone: 0.4,
+    leafTone: 0.4,
+    toneMin: 0,
+    toneMax: 1,
+    toneGamma: 1,
+    toneBlur: 2,
+    grainAmount: 0.03,
+    grainSize: 1,
+    // The hannah-figma ramp as tuned in the lab (green stop at 87%, no 100% stop).
+    preset: "custom",
+    stops: [
+      { pos: 0, color: "#000000" },
+      { pos: 0.15, color: "#000000" },
+      { pos: 0.57, color: "#fbaea6" },
+      { pos: 0.66, color: "#fcc1a2" },
+      { pos: 0.72, color: "#fd7977" },
+      { pos: 0.83, color: "#8c6a73" },
+      { pos: 0.87, color: "#839275" },
+      { pos: 0.89, color: "#d5b46d" },
+      { pos: 0.98, color: "#c18e97" },
+    ],
+    darkStops: TONE_DARK_STOPS.map((s) => ({ ...s })),
+    darkTint: 0.68,
+    petalShadow: "#3a2440",
+    petalShadowReach: 0.35,
   },
   target: "all",
   view: "final",
@@ -641,6 +817,40 @@ int popLevel(vec2 cell, int base, int maxLevel) {
   return min(base, i + 1);
 }
 #endif
+#ifdef EFFECT_TONE
+uniform sampler2D uToneTex;   // the tone image over the capture (r = tone)
+uniform vec3 uToneLevels;     // min, max, gamma
+uniform int uToneGrey;        // 1: show the tone image itself
+uniform float uGrainAmount;
+uniform float uGrainSize;
+uniform float uGrainTime;
+uniform int uStopCount;
+uniform float uStopPos[${TONE_MAX_STOPS}];
+uniform vec3 uStopCol[${TONE_MAX_STOPS}];
+uniform float uDarkTint;
+uniform vec4 uPetalShadow;  // sRGB colour, reach
+uniform int uDarkStopCount;
+uniform float uDarkStopPos[${TONE_MAX_STOPS}];
+uniform vec3 uDarkStopCol[${TONE_MAX_STOPS}];
+/** The dark parts' ramp, as gradientMap. */
+vec3 darkMap(float t) {
+  if (t <= uDarkStopPos[0]) return uDarkStopCol[0];
+  for (int i = 1; i < ${TONE_MAX_STOPS}; i++) {
+    if (i >= uDarkStopCount) break;
+    if (t <= uDarkStopPos[i]) return mix(uDarkStopCol[i - 1], uDarkStopCol[i], clamp((t - uDarkStopPos[i - 1]) / max(uDarkStopPos[i] - uDarkStopPos[i - 1], 1e-5), 0.0, 1.0));
+  }
+  return uDarkStopCol[uDarkStopCount - 1];
+}
+/** The gradient map: between the stops either side, interpolated in sRGB (as Figma does). */
+vec3 gradientMap(float t) {
+  if (t <= uStopPos[0]) return uStopCol[0];
+  for (int i = 1; i < ${TONE_MAX_STOPS}; i++) {
+    if (i >= uStopCount) break;
+    if (t <= uStopPos[i]) return mix(uStopCol[i - 1], uStopCol[i], clamp((t - uStopPos[i - 1]) / max(uStopPos[i] - uStopPos[i - 1], 1e-5), 0.0, 1.0));
+  }
+  return uStopCol[uStopCount - 1];
+}
+#endif
 #ifdef EFFECT_BLOBS
 uniform sampler2D uBlobCells; // per cell: r = on; texel (x, y) is cell uBlobOrigin + (x, y)
 uniform vec2 uBlobOrigin;
@@ -784,6 +994,32 @@ void main() {
     else fragColor = vec4(vec3(1.0 - depth01(c)), 1.0);
     return;
   }
+#ifdef EFFECT_TONE
+  // The tone image (built in passes, see TONE_PASS_FRAG), grain last, then the gradient map on its
+  // Rec. 709 luminance. The silhouette is the capture's, per pixel; transparent outside it.
+  {
+    vec2 c = toCapture(px);
+    if (isBg(c)) discard;
+    float t = texture(uToneTex, cap(c)).r;
+    vec2 gp = floor(px / max(uGrainSize, 0.5));
+    t += (hash12(gp + uGrainTime * vec2(17.31, 5.17)) - 0.5) * 2.0 * uGrainAmount;
+    t = clamp(dot(vec3(t), vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    // Levels, just before the map.
+    t = pow(clamp((t - uToneLevels.x) / max(uToneLevels.y - uToneLevels.x, 1e-3), 0.0, 1.0), uToneLevels.z);
+    vec3 col = vec3(t);
+    if (uToneGrey == 0) {
+      col = gradientMap(t);
+      // Stamens, stem and leaves: their own dark ramp over the main one.
+      ivec2 ts = textureSize(uToneTex, 0);
+      float part = texelFetch(uToneTex, clamp(ivec2(cap(c) * vec2(ts)), ivec2(0), ts - 1), 0).a;
+      if (part > 0.5) col = mix(col, darkMap(t), uDarkTint);
+      // Petals: dark purple where the map goes black.
+      else if (part > -0.5) col = mix(uPetalShadow.rgb, col, smoothstep(0.0, max(uPetalShadow.a, 1e-3), dot(col, vec3(0.2126, 0.7152, 0.0722))));
+    }
+    fragColor = vec4(col, 1.0);
+    return;
+  }
+#endif
 #ifdef EFFECT_BLOBS
   // Flat white goo: the cell union, swollen and fused under the hotspot, sagging down. Its own
   // silhouette (drips hang past the flower); transparent everywhere else.
@@ -1204,6 +1440,289 @@ void main() {
   fragColor = vec4(sum / wsum, 0.0, 0.0, 1.0);
 }
 `;
+// --- TONE's passes, one texel per capture texel (gl_FragCoord = the capture's texel) ------------
+
+/** Linear depth, 0 (near) … 1 (far) across the capture camera's range, premultiplied by coverage: (d·cov, cov, raw depth, part id; -1 off the flower). */
+const TONE_DEPTH_FRAG = /* glsl */ `
+${PANEL_COMMON}
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  float d = texelFetch(uDepth, p, 0).r;
+  if (d > 0.99999) { fragColor = vec4(0.0, 0.0, 0.0, -1.0); return; }
+  float z = d * 2.0 - 1.0;
+  float lin = 2.0 * uCamNear * uCamFar / (uCamFar + uCamNear - z * (uCamFar - uCamNear));
+  float l01 = (lin - uCamNear) / (uCamFar - uCamNear);
+  fragColor = vec4(l01, 1.0, l01, floor(texelFetch(uColor, p, 0).a * 8.0));
+}
+`;
+/**
+ * A separable Gaussian. Mode 0: of (d·cov, cov), so the depth is averaged only over the flower and
+ * carries on smoothly past its edge; on the flower, only from the same part within uDepthEdge of the
+ * centre's depth, so it doesn't smear across a depth jump or from one part onto another. Mode 1 (the tone's smoothing): of the tone, over the flower,
+ * weighted down across depth steps, so the silhouette and overlaps stay sharp.
+ */
+const TONE_BLUR_FRAG = /* glsl */ `
+precision highp float;
+uniform sampler2D uTBSrc;
+uniform vec2 uTBDir;
+uniform float uTBSigma;  // texels
+uniform int uTBMode;
+uniform float uDepthEdge;
+out vec4 fragColor;
+void main() {
+  ivec2 size = textureSize(uTBSrc, 0);
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  vec4 c0 = texelFetch(uTBSrc, p, 0);
+  if (uTBMode == 1 && c0.g < 0.5) { fragColor = c0; return; }
+  bool onFlower = uTBMode == 0 && c0.a >= 0.0;
+  float r = ceil(uTBSigma * 2.5);
+  float stride = max(1.0, ceil(r / 32.0));
+  vec4 sum = vec4(0.0);
+  float wsum = 0.0;
+  for (int i = -32; i <= 32; i++) {
+    float o = float(i) * stride;
+    if (abs(o) > r) continue;
+    ivec2 q = clamp(p + ivec2(uTBDir * o), ivec2(0), size - 1);
+    vec4 s = texelFetch(uTBSrc, q, 0);
+    float w = exp(-0.5 * o * o / max(uTBSigma * uTBSigma, 1e-3));
+    if (uTBMode == 1) {
+      float dz = (s.b - c0.b) / 0.015;
+      w *= s.g * exp(-dz * dz);
+    }
+    if (onFlower) w *= step(0.0, s.a) * step(abs(s.a - c0.a), 0.5) * step(abs(s.b - c0.b), uDepthEdge);
+    sum += s * w;
+    wsum += w;
+  }
+  if (uTBMode == 1) fragColor = vec4(sum.r / max(wsum, 1e-5), c0.gba);
+  else if (onFlower) fragColor = vec4(sum.r / max(sum.g, 1e-5), 1.0, c0.b, c0.a);
+  else fragColor = vec4(sum.rg / max(wsum, 1e-5), 0.0, -1.0);
+}
+`;
+/**
+ * The tone image: (tone, coverage, raw depth 0–1, 1). Smooth normals from the blurred depth, lit by
+ * the key light; × ambient occlusion × the petal gradient × base brightness; + rim; then exposure
+ * and contrast. Grain and the map come in the effect pass.
+ */
+const TONE_PASS_FRAG = /* glsl */ `
+${PANEL_COMMON}
+uniform sampler2D uToneDepth;  // the blurred (d·cov, cov)
+uniform mat4 uCapProjInv;
+uniform vec4 uCapRect;         // CSS px
+uniform float uToneDpr;        // capture texels per CSS px
+uniform vec3 uKeyDir;          // view space
+uniform float uKeyStrength;
+uniform float uRimStrength;
+uniform float uRimPx;
+uniform float uAoStrength;
+uniform float uAoPx;
+uniform float uPxWorld;        // view units per CSS px, per unit of distance
+uniform float uPetalGradient;
+uniform vec2 uHeadC;           // CSS px
+uniform float uHeadR;
+uniform float uToneAlbedo;
+uniform float uToneExposure;
+uniform float uToneContrast;
+uniform float uDepthEdge;
+uniform vec3 uPartTone;  // stamens, stem, leaves
+uniform vec4 uLocal;     // amount, scale (CSS px), centre, gain
+uniform float uFaceShading;
+uniform float uFacetMix;
+uniform vec2 uHighlight;       // strength, size (0 tight … 1 broad)
+uniform sampler2D uShadowMap;  // the key light's depth (orthographic), 0–1
+uniform mat4 uShadowMat;       // capture view space → the key light's clip space
+uniform vec4 uCastShadow;      // on, strength, softness (shadow-map texels), shadow-map size
+uniform vec3 uAnchorView;      // the top of the stem (the head's base), view space
+uniform vec3 uThroat;          // darken, radius (share of the head's radius), the head's radius (view units)
+uniform float uAoLargePx;
+uniform vec2 uCentreSoften;  // amount, radius (share of the head's reach)
+ivec2 gSize;
+float gD0;      // the centre's raw depth and part
+float gPart;
+/** The part id at q (-1 off the flower). */
+float partAt(ivec2 q) {
+  q = clamp(q, ivec2(0), gSize - 1);
+  return texelFetch(uDepth, q, 0).r > 0.99999 ? -1.0 : floor(texelFetch(uColor, q, 0).a * 8.0);
+}
+float zRange() { return uCamFar - uCamNear; }
+/** Raw linear depth 0–1, or -1 off the flower. */
+float rawD(ivec2 q) {
+  q = clamp(q, ivec2(0), gSize - 1);
+  float d = texelFetch(uDepth, q, 0).r;
+  if (d > 0.99999) return -1.0;
+  float z = d * 2.0 - 1.0;
+  float lin = 2.0 * uCamNear * uCamFar / (uCamFar + uCamNear - z * (uCamFar - uCamNear));
+  return (lin - uCamNear) / zRange();
+}
+/** The blurred depth 0–1, or -1 where nothing of the flower is near. */
+float smoothD(ivec2 q) {
+  vec2 rg = texelFetch(uToneDepth, clamp(q, ivec2(0), gSize - 1), 0).rg;
+  return rg.g > 1e-3 ? rg.r / rg.g : -1.0;
+}
+/** The view-space point at texel q, depth d (0–1). */
+vec3 viewPos(vec2 q, float d) {
+  vec2 ndc = (q + 0.5) / vec2(gSize) * 2.0 - 1.0;
+  vec4 v = uCapProjInv * vec4(ndc, 1.0, 1.0);
+  vec3 ray = v.xyz / v.w;
+  ray /= -ray.z;
+  return ray * (uCamNear + d * zRange());
+}
+/** The blurred depth at q, or -1 if q is another part or a depth jump away (off the flower, the blur carries on past the edge). */
+float sameD(ivec2 q) {
+  float pq = partAt(q);
+  if (pq >= 0.0 && (abs(pq - gPart) > 0.5 || abs(rawD(q) - gD0) > uDepthEdge)) return -1.0;
+  return smoothD(q);
+}
+/** The difference along one axis: central, or one-sided where a side is off the flower or steps away. */
+vec3 diffAlong(ivec2 p, ivec2 o, vec3 P0) {
+  float da = sameD(p + o);
+  float db = sameD(p - o);
+  vec3 a = da < 0.0 ? P0 : viewPos(vec2(p + o), da);
+  vec3 b = db < 0.0 ? P0 : viewPos(vec2(p - o), db);
+  vec3 fa = a - P0;
+  vec3 fb = P0 - b;
+  if (da < 0.0) return fb;
+  if (db < 0.0) return fa;
+  return abs(fa.z) < abs(fb.z) ? fa : fb;
+}
+void main() {
+  gSize = textureSize(uDepth, 0);
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  float d0 = rawD(p);
+  if (d0 < 0.0) { fragColor = vec4(0.0, 0.0, 1.0, -1.0); return; }
+  gD0 = d0;
+  gPart = partAt(p);
+  float s0 = smoothD(p);
+  if (s0 < 0.0) s0 = d0;
+  vec3 P0 = viewPos(vec2(p), s0);
+
+  // 1. Smooth lighting: the normal of the blurred depth.
+  vec3 N = normalize(cross(diffAlong(p, ivec2(1, 0), P0), diffAlong(p, ivec2(0, 1), P0)));
+  if (N.z < 0.0) N = -N;
+  // The cube face's own flat normal, mixed in so each rectangle shades a little on its own.
+  vec3 Nf = normalize(texelFetch(uNormal, p, 0).xyz * 2.0 - 1.0);
+  vec3 Nmix = normalize(mix(N, Nf, uFaceShading));
+  float lit = max(dot(Nmix, uKeyDir), 0.0);
+  // Local lighting: against the surface's overall normal (the blurred depth's slope over
+  // localScale, same part only), so each petal gets its own spread around localCentre.
+  if (uLocal.x > 0.0) {
+    int R = max(1, int(uLocal.y * uToneDpr));
+    vec3 axes[2];
+    for (int k = 0; k < 2; k++) {
+      ivec2 o = (k == 0 ? ivec2(1, 0) : ivec2(0, 1)) * R;
+      float pa = partAt(p + o), pb = partAt(p - o);
+      float da = abs(pa - gPart) < 0.5 ? smoothD(p + o) : -1.0;
+      float db = abs(pb - gPart) < 0.5 ? smoothD(p - o) : -1.0;
+      vec3 fa = da < 0.0 ? vec3(0.0) : viewPos(vec2(p + o), da) - P0;
+      vec3 fb = db < 0.0 ? vec3(0.0) : P0 - viewPos(vec2(p - o), db);
+      axes[k] = da < 0.0 ? fb : db < 0.0 ? fa : 0.5 * (fa + fb);
+    }
+    vec3 Nl = N;
+    if (dot(axes[0], axes[0]) > 0.0 && dot(axes[1], axes[1]) > 0.0) {
+      Nl = normalize(cross(axes[0], axes[1]));
+      if (Nl.z < 0.0) Nl = -Nl;
+    }
+    float litLocal = clamp(uLocal.z + (lit - max(dot(Nl, uKeyDir), 0.0)) * uLocal.w, 0.0, 1.0);
+    lit = mix(lit, litLocal, uLocal.x);
+  }
+  // Faceted: each voxel face's own light, half-Lambert (tops light, sides mid, undersides dark).
+  if (uFacetMix > 0.0) lit = mix(lit, clamp(0.5 + 0.5 * dot(Nf, uKeyDir), 0.0, 1.0), uFacetMix);
+  // Near the centre, on petals, the key's shading fades out (the dark at the stamens' base).
+  vec2 cssC = uCapRect.xy + vec2(float(p.x) + 0.5, float(gSize.y - p.y) - 0.5) / uToneDpr;
+  float nearC = gPart < 0.5 ? uCentreSoften.x * (1.0 - smoothstep(0.3 * uCentreSoften.y, uCentreSoften.y, distance(cssC, uHeadC) / max(uHeadR / 0.75, 1.0))) : 0.0;
+  float key = mix(1.0, lit, uKeyStrength * (1.0 - nearC));
+
+  // Cast shadows: this point (nudged off its face) in the key light's shadow map, PCF 5×5.
+  vec3 Praw = viewPos(vec2(p), d0);
+  if (uCastShadow.x > 0.5) {
+    float pxW = uPxWorld * (uCamNear + d0 * zRange()) / uToneDpr;  // one texel, view units
+    vec4 lp = uShadowMat * vec4(Praw + Nf * pxW * 2.0, 1.0);
+    vec3 sp = lp.xyz / lp.w * 0.5 + 0.5;
+    if (all(greaterThan(sp.xy, vec2(0.0))) && all(lessThan(sp.xy, vec2(1.0)))) {
+      float texel = uCastShadow.z / uCastShadow.w;
+      float litN = 0.0;
+      for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++) {
+          float sd = texture(uShadowMap, sp.xy + vec2(float(x), float(y)) * 0.5 * texel).r;
+          litN += sp.z - 0.0015 <= sd ? 1.0 : 0.0;
+        }
+      key *= 1.0 - uCastShadow.y * (1.0 - litN / 25.0);
+    }
+  }
+  // 3. Ambient occlusion: samples in a disc that stand in front of the local (smoothed) surface.
+  // The plane through the blurred depth is the baseline, so slopes don't occlude themselves.
+  float lin0 = uCamNear + d0 * zRange();
+  float rWorld = uAoPx * uPxWorld * lin0 / zRange();   // the radius, as depth 0–1
+  vec2 grad = vec2(sameD(p + ivec2(1, 0)) - sameD(p - ivec2(1, 0)), sameD(p + ivec2(0, 1)) - sameD(p - ivec2(0, 1))) * 0.5;
+  if (sameD(p + ivec2(1, 0)) < 0.0 || sameD(p - ivec2(1, 0)) < 0.0 || sameD(p + ivec2(0, 1)) < 0.0 || sameD(p - ivec2(0, 1)) < 0.0) grad = vec2(0.0);
+  float occ = 0.0;
+  float rot = hash12(vec2(p)) * 6.2831853;
+  const int AO_N = 16;
+  for (int i = 0; i < AO_N; i++) {
+    float f = (float(i) + 0.5) / float(AO_N);
+    float a = rot + float(i) * 2.3999632;
+    vec2 off = vec2(cos(a), sin(a)) * sqrt(f) * uAoPx * uToneDpr;
+    float ds = rawD(p + ivec2(off));
+    // Only from the same surface: not across parts or depth jumps.
+    if (ds < 0.0 || abs(partAt(p + ivec2(off)) - gPart) > 0.5 || abs(ds - d0) > uDepthEdge) continue;
+    float diff = (s0 + dot(grad, off)) - ds;
+    occ += smoothstep(0.0, rWorld, diff) * (1.0 - smoothstep(rWorld * 2.0, rWorld * 6.0, diff));
+  }
+  float ao = 1.0 - uAoStrength * clamp(occ / float(AO_N) * 2.0, 0.0, 1.0);
+  // Wide-range AO, for deep areas (the throat): any part in front, within aoLargeRadius.
+  if (uAoLargePx > 0.0) {
+    float rL = uAoLargePx * uPxWorld * lin0 / zRange();
+    float occL = 0.0;
+    const int AOL_N = 16;
+    for (int i = 0; i < AOL_N; i++) {
+      float f = (float(i) + 0.5) / float(AOL_N);
+      float a = rot * 1.7 + float(i) * 2.3999632;
+      float ds = rawD(p + ivec2(vec2(cos(a), sin(a)) * sqrt(f) * uAoLargePx * uToneDpr));
+      if (ds < 0.0) continue;
+      float diff = d0 - ds;
+      occL += smoothstep(0.0, rL * 0.5, diff) * (1.0 - smoothstep(rL * 1.5, rL * 3.0, diff));
+    }
+    ao *= 1.0 - uAoStrength * clamp(occL / float(AOL_N) * 2.0, 0.0, 1.0);
+  }
+
+  // 2. Rim: the share of a ring rimWidth out that's off the flower or well behind it.
+  float rim = 0.0;
+  if (uRimPx > 0.0) {
+    float out_ = 0.0;
+    for (int i = 0; i < 12; i++) {
+      float a = float(i) * 0.5235988;
+      float ds = rawD(p + ivec2(vec2(cos(a), sin(a)) * uRimPx * uToneDpr));
+      if (ds < 0.0 || ds > d0 + 0.04) out_ += 1.0;
+    }
+    rim = clamp(out_ / 12.0 * 2.0, 0.0, 1.0);
+  }
+
+  // 4. Petal gradient: by distance from the head's centre, petals only.
+  vec2 css = uCapRect.xy + vec2(float(p.x) + 0.5, float(gSize.y - p.y) - 0.5) / uToneDpr;
+  float part = gPart;
+  float g = 1.0;
+  if (part < 0.5) g = mix(1.0, mix(0.3, 1.0, smoothstep(0.1, 1.0, distance(css, uHeadC) / max(uHeadR, 1.0))), uPetalGradient);
+
+  // 5. Base brightness.
+  float alb = mix(1.0, texelFetch(uNormal, p, 0).a, uToneAlbedo);
+
+  // Throat: darker toward the head's base, where it meets the stem (in 3D).
+  float throat = uThroat.x * (1.0 - smoothstep(0.0, max(uThroat.y * uThroat.z, 1e-3), distance(Praw, uAnchorView)));
+  // Soft highlight: broad, matte, per face (the face-mixed normal).
+  float hl = 0.0;
+  if (uHighlight.x > 0.0) {
+    vec3 H = normalize(uKeyDir + normalize(-Praw));
+    float e = mix(40.0, 3.0, clamp(uHighlight.y, 0.0, 1.0));
+    hl = uHighlight.x * smoothstep(0.0, 1.0, pow(max(dot(Nmix, H), 0.0), e));
+  }
+  float t = (key * ao * g * alb * uToneExposure + hl) * (1.0 - throat) + uRimStrength * rim;
+  // The stamens and the stem, darker.
+  if (part > 0.5 && part < 2.5) t *= uPartTone.x;
+  else if (part > 2.5 && part < 3.5) t *= uPartTone.y;
+  else if (part > 3.5) t *= uPartTone.z;
+  t = (t - 0.5) * uToneContrast + 0.5;
+  fragColor = vec4(clamp(t, 0.0, 1.0), 1.0, d0, part);
+}
+`;
 /** BLOBS' mask: at most this many cells a side. */
 const MAX_BLOB_CELLS = 256;
 /** Cells of margin round the flower's bounds for BLOBS (swelling and drips reach past it). */
@@ -1277,6 +1796,26 @@ export class HeadPixels {
   );
   private readonly faceMaskMaterial: THREE.RawShaderMaterial;
   private readonly faceBlurMaterial: THREE.RawShaderMaterial;
+  /** TONE: depth (float: prepared, then blurred back into it) and the tone image (half: built, then smoothed back into it), with a scratch each. */
+  private readonly toneDepthTargets = [0, 1].map(
+    () => new THREE.WebGLRenderTarget(1, 1, { type: THREE.FloatType, depthBuffer: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false }),
+  );
+  private readonly toneTargets = [0, 1].map(
+    () => new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false }),
+  );
+  private readonly toneDepthMaterial: THREE.RawShaderMaterial;
+  private readonly toneBlurMaterial: THREE.RawShaderMaterial;
+  private readonly tonePassMaterial: THREE.RawShaderMaterial;
+  private readonly headBox = new THREE.Box3();
+  /** TONE's cast shadows: the key light's orthographic camera, its depth map, and a depth-only material. */
+  private readonly shadowCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  private readonly shadowTarget = (() => {
+    const t = new THREE.WebGLRenderTarget(2048, 2048, { depthBuffer: true });
+    t.depthTexture = new THREE.DepthTexture(2048, 2048, THREE.UnsignedIntType);
+    t.depthTexture.minFilter = t.depthTexture.magFilter = THREE.NearestFilter;
+    return t;
+  })();
+  private readonly shadowDepthMaterial = new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide });
   /** The flower head's box on screen (CSS px), read back from the mask every few frames: the melt travels through it. */
   private blobHead: { x: number; y: number; w: number; h: number } | null = null;
   private blobReadFrame = 0;
@@ -1380,6 +1919,53 @@ export class HeadPixels {
       uBlurDir: { value: new THREE.Vector2() },
       uBlurSigma: { value: 2 },
       uBlurSrc: { value: null as THREE.Texture | null },
+      uToneTex: { value: null as THREE.Texture | null },
+      uToneLevels: { value: new THREE.Vector3(0, 1, 1) },
+      uDepthEdge: { value: 0.02 },
+      uPartTone: { value: new THREE.Vector3(1, 1, 1) },
+      uLocal: { value: new THREE.Vector4() },
+      uFaceShading: { value: 0 },
+      uCentreSoften: { value: new THREE.Vector2(0, 0.5) },
+      uFacetMix: { value: 0 },
+      uHighlight: { value: new THREE.Vector2(0, 0.5) },
+      uShadowMap: { value: null as THREE.Texture | null },
+      uShadowMat: { value: new THREE.Matrix4() },
+      uCastShadow: { value: new THREE.Vector4(0, 0, 1, 2048) },
+      uAnchorView: { value: new THREE.Vector3() },
+      uThroat: { value: new THREE.Vector3(0, 0.5, 1) },
+      uAoLargePx: { value: 0 },
+      uPetalShadow: { value: new THREE.Vector4(0, 0, 0, 0) },
+      uDarkTint: { value: 0 },
+      uDarkStopCount: { value: 2 },
+      uDarkStopPos: { value: new Array<number>(TONE_MAX_STOPS).fill(1) },
+      uDarkStopCol: { value: Array.from({ length: TONE_MAX_STOPS }, () => new THREE.Vector3()) },
+      uToneGrey: { value: 1 },
+      uGrainAmount: { value: 0 },
+      uGrainSize: { value: 1 },
+      uGrainTime: { value: 0 },
+      uStopCount: { value: 2 },
+      uStopPos: { value: new Array<number>(TONE_MAX_STOPS).fill(1) },
+      uStopCol: { value: Array.from({ length: TONE_MAX_STOPS }, () => new THREE.Vector3()) },
+      uTBSrc: { value: null as THREE.Texture | null },
+      uTBDir: { value: new THREE.Vector2() },
+      uTBSigma: { value: 1 },
+      uTBMode: { value: 0 },
+      uToneDepth: { value: null as THREE.Texture | null },
+      uCapProjInv: { value: new THREE.Matrix4() },
+      uToneDpr: { value: 1 },
+      uKeyDir: { value: new THREE.Vector3(0, 0, 1) },
+      uKeyStrength: { value: 0.8 },
+      uRimStrength: { value: 0 },
+      uRimPx: { value: 0 },
+      uAoStrength: { value: 0 },
+      uAoPx: { value: 10 },
+      uPxWorld: { value: 0.001 },
+      uPetalGradient: { value: 0 },
+      uHeadC: { value: new THREE.Vector2() },
+      uHeadR: { value: 100 },
+      uToneAlbedo: { value: 0 },
+      uToneExposure: { value: 1 },
+      uToneContrast: { value: 1 },
       uPartGlyphScale: { value: 0.7 },
       uPartGlyphLevels: { value: 4 },
       uPartToneLift: { value: 0 },
@@ -1461,6 +2047,9 @@ export class HeadPixels {
       new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: PANEL_VERT, fragmentShader, depthTest: false, depthWrite: false, uniforms });
     this.faceMaskMaterial = pass(FACE_MASK_FRAG);
     this.faceBlurMaterial = pass(FACE_BLUR_FRAG);
+    this.toneDepthMaterial = pass(TONE_DEPTH_FRAG);
+    this.toneBlurMaterial = pass(TONE_BLUR_FRAG);
+    this.tonePassMaterial = pass(TONE_PASS_FRAG);
     this.effectMaterial = material;
     this.quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
     this.quad.frustumCulled = false;
@@ -1770,6 +2359,7 @@ export class HeadPixels {
     } else this.range = null;
 
     if (isBlobKind(p.effect)) this.updateBlobs(renderer, rect, ax, ay, cell, grow);
+    if (p.effect === "tone") this.updateTone(renderer, scene, camera, rect, size, ax, ay);
 
     // 4. The effect.
     const autoClear = renderer.autoClear;
@@ -1832,7 +2422,7 @@ export class HeadPixels {
       hy = 0.5 + 0.35 * Math.sin(2 * th + 1.1) + 0.05 * noise(1.7, t * 3, seed);
       ha = 0.92 + 0.08 * noise(t * 2.3, 8.1, seed);
     }
-    u.uHot.value.set(head.x + hx * head.w, head.y + hy * head.h, this.reducedMotion ? 0 : ha);
+    u.uHot.value.set(head.x + hx * head.w, head.y + hy * head.h, this.reducedMotion || !q.melt ? 0 : ha);
     if (this.reducedMotion) u.uMeltPreview.value = 0;
 
     if (q.faces) this.renderFaces(renderer, rect, grow, q);
@@ -1914,6 +2504,159 @@ export class HeadPixels {
     u.uViewport.value.copy(viewportWas);
   }
 
+  /**
+   * TONE: builds the tone image over the capture, one texel per capture texel: linear depth, its
+   * coverage-normalized blur (normalBlur), the tone pass, then the edge-preserving smoothing
+   * (toneBlur). Grain and the gradient map are in the effect pass.
+   */
+  private updateTone(
+    renderer: THREE.WebGLRenderer,
+    scene: THREE.Scene,
+    camera: THREE.PerspectiveCamera,
+    rect: { x: number; y: number; w: number; h: number },
+    size: { width: number; height: number },
+    ax: number,
+    ay: number,
+  ) {
+    const t = this.params.tone;
+    const u = this.uniforms;
+    const w = this.target.width;
+    const h = this.target.height;
+    const dpr = w / rect.w;
+    for (const r of [...this.toneDepthTargets, ...this.toneTargets]) if (r.width !== w || r.height !== h) r.setSize(w, h);
+    const [dA, dB] = this.toneDepthTargets;
+    const [tA, tB] = this.toneTargets;
+
+    // The key light, as the cells' light: world azimuth/elevation into view space.
+    const az = THREE.MathUtils.degToRad(t.keyAzimuth);
+    const el = THREE.MathUtils.degToRad(t.keyElevation);
+    u.uKeyDir.value.set(Math.cos(el) * Math.sin(az), Math.sin(el), Math.cos(el) * Math.cos(az)).transformDirection(camera.matrixWorldInverse);
+    u.uKeyStrength.value = t.keyStrength;
+    u.uRimStrength.value = t.rimStrength;
+    u.uRimPx.value = t.rimWidth;
+    u.uAoStrength.value = t.aoStrength;
+    u.uAoPx.value = Math.max(0.5, t.aoRadius);
+    u.uPxWorld.value = (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2)) / (camera.zoom * size.height);
+    u.uPetalGradient.value = t.petalGradient;
+    u.uToneAlbedo.value = t.albedoWeight;
+    u.uToneExposure.value = t.exposure;
+    u.uToneContrast.value = t.contrast;
+    u.uDepthEdge.value = t.depthEdgeThreshold;
+    u.uPartTone.value.set(t.stamenTone, t.stemTone, t.leafTone);
+    u.uLocal.value.set(t.localLight ?? 0, t.localScale ?? 30, t.localCentre ?? 0.65, t.localGain ?? 2);
+    u.uFaceShading.value = t.faceShading ?? 0;
+    u.uFacetMix.value = t.facetMix ?? 0;
+    u.uHighlight.value.set(t.highlightStrength ?? 0, t.highlightSize ?? 0.6);
+    u.uAoLargePx.value = t.aoLargeRadius ?? 0;
+    u.uCentreSoften.value.set(t.centreSoften ?? 0, t.centreRadius ?? 0.5);
+    u.uToneLevels.value.set(t.toneMin, t.toneMax, Math.max(0.05, t.toneGamma));
+    u.uToneDpr.value = dpr;
+    u.uCapProjInv.value.copy(this.capCam.projectionMatrixInverse);
+    // The head's centre: the top of the stem (the bloom rig's pivot); its reach: the head's farthest corner on screen.
+    this.headBox.makeEmpty();
+    for (const { mesh, part } of this.members) if (part <= PART.tip) this.headBox.expandByObject(mesh);
+    let reach = 0;
+    if (!this.headBox.isEmpty()) {
+      const { min, max } = this.headBox;
+      for (let i = 0; i < 8; i++) {
+        this.v.set(i & 1 ? max.x : min.x, i & 2 ? max.y : min.y, i & 4 ? max.z : min.z).project(camera);
+        reach = Math.max(reach, Math.hypot(((this.v.x + 1) / 2) * size.width - ax, ((1 - this.v.y) / 2) * size.height - ay));
+      }
+    }
+    u.uHeadC.value.set(ax, ay);
+    u.uHeadR.value = reach * 0.75 || rect.w / 2;
+    // Throat: the head's base (the top of the stem) in view space, and the head's radius.
+    u.uAnchorView.value.copy(this.anchor).applyMatrix4(camera.matrixWorldInverse);
+    const headR = this.headBox.isEmpty() ? 1 : this.headBox.getBoundingSphere(new THREE.Sphere()).radius;
+    u.uThroat.value.set(t.throatDarken ?? 0, t.throatRadius ?? 0.5, headR);
+
+    // Cast shadows: the members' depth from the key light (orthographic, fitted to their bounds).
+    u.uCastShadow.value.set(t.shadowsOn ? 1 : 0, t.shadowStrength ?? 0.6, t.shadowSoftness ?? 3, this.shadowTarget.width);
+    if (t.shadowsOn && !this.box.isEmpty()) {
+      const sphere = this.box.getBoundingSphere(new THREE.Sphere());
+      const dir = new THREE.Vector3(Math.cos(el) * Math.sin(az), Math.sin(el), Math.cos(el) * Math.cos(az));
+      const sc = this.shadowCam;
+      const r = sphere.radius * 1.05;
+      sc.left = -r;
+      sc.right = r;
+      sc.top = r;
+      sc.bottom = -r;
+      sc.near = r * 0.05;
+      sc.far = r * 3;
+      sc.position.copy(sphere.center).addScaledVector(dir, r * 1.5);
+      sc.up.set(Math.abs(dir.y) > 0.99 ? 1 : 0, Math.abs(dir.y) > 0.99 ? 0 : 1, 0);
+      sc.lookAt(sphere.center);
+      sc.layers.set(EFFECT_LAYER);
+      sc.updateMatrixWorld(true);
+      sc.updateProjectionMatrix();
+      const override = scene.overrideMaterial;
+      const background = scene.background;
+      const shadowAuto = renderer.shadowMap.autoUpdate;
+      scene.overrideMaterial = this.shadowDepthMaterial;
+      scene.background = null;
+      renderer.shadowMap.autoUpdate = false;
+      renderer.setRenderTarget(this.shadowTarget);
+      renderer.clear(true, true, false);
+      renderer.render(scene, sc);
+      renderer.setRenderTarget(null);
+      scene.overrideMaterial = override;
+      scene.background = background;
+      renderer.shadowMap.autoUpdate = shadowAuto;
+      u.uShadowMap.value = this.shadowTarget.depthTexture;
+      // Capture view space → world (the camera's pose) → the light's clip space.
+      u.uShadowMat.value.multiplyMatrices(sc.projectionMatrix, sc.matrixWorldInverse).multiply(camera.matrixWorld);
+    }
+
+    // Grain and the map.
+    u.uToneGrey.value = t.toneView === "grey" ? 1 : 0;
+    u.uGrainAmount.value = t.grainAmount;
+    u.uGrainSize.value = t.grainSize;
+    u.uGrainTime.value = this.reducedMotion ? 0 : Math.floor(u.uTime.value * 8) % 64;
+    const ramp = (list: ToneStop[], count: THREE.IUniform, pos: THREE.IUniform, col: THREE.IUniform) => {
+      const stops = [...list].sort((a, b) => a.pos - b.pos).slice(0, TONE_MAX_STOPS);
+      if (stops.length === 0) stops.push({ pos: 0, color: "#000000" }, { pos: 1, color: "#ffffff" });
+      count.value = stops.length;
+      stops.forEach((s, i) => {
+        pos.value[i] = s.pos;
+        col.value[i].set(...hexToRgb(s.color));
+      });
+    };
+    ramp(t.stops, u.uStopCount, u.uStopPos, u.uStopCol);
+    ramp(t.darkStops ?? TONE_DARK_STOPS, u.uDarkStopCount, u.uDarkStopPos, u.uDarkStopCol);
+    u.uDarkTint.value = t.darkTint;
+    u.uPetalShadow.value.set(...hexToRgb(t.petalShadow ?? "#000000"), t.petalShadowReach ?? 0);
+
+    const rectWas = u.uRect.value.clone();
+    const viewportWas = u.uViewport.value.clone();
+    u.uRect.value.set(0, 0, w, h);
+    u.uViewport.value.set(w, h);
+    const draw = (m: THREE.RawShaderMaterial, to: THREE.WebGLRenderTarget) => {
+      this.quad.material = m;
+      renderer.setRenderTarget(to);
+      renderer.render(this.overlay, this.overlayCam);
+    };
+    const blur = (a: THREE.WebGLRenderTarget, b: THREE.WebGLRenderTarget, sigma: number, mode: number) => {
+      u.uTBSigma.value = sigma;
+      u.uTBMode.value = mode;
+      u.uTBSrc.value = a.texture;
+      u.uTBDir.value.set(1, 0);
+      draw(this.toneBlurMaterial, b);
+      u.uTBSrc.value = b.texture;
+      u.uTBDir.value.set(0, 1);
+      draw(this.toneBlurMaterial, a);
+    };
+    draw(this.toneDepthMaterial, dA);
+    if (t.normalBlur > 0) blur(dA, dB, t.normalBlur * dpr, 0);
+    u.uToneDepth.value = dA.texture;
+    draw(this.tonePassMaterial, tA);
+    if (t.toneBlur > 0) blur(tA, tB, t.toneBlur * dpr, 1);
+    u.uToneTex.value = tA.texture;
+    renderer.setRenderTarget(null);
+    this.quad.material = this.effectMaterial;
+    u.uRect.value.copy(rectWas);
+    u.uViewport.value.copy(viewportWas);
+  }
+
   /** Takes the members off the effect layer and frees the GPU resources. */
   dispose() {
     for (const { mesh } of this.members) mesh.layers.disable(EFFECT_LAYER);
@@ -1931,6 +2674,13 @@ export class HeadPixels {
     for (const t of this.faceTargets) t.dispose();
     this.faceMaskMaterial.dispose();
     this.faceBlurMaterial.dispose();
+    for (const t of [...this.toneDepthTargets, ...this.toneTargets]) t.dispose();
+    this.toneDepthMaterial.dispose();
+    this.shadowTarget.depthTexture?.dispose();
+    this.shadowTarget.dispose();
+    this.shadowDepthMaterial.dispose();
+    this.toneBlurMaterial.dispose();
+    this.tonePassMaterial.dispose();
     for (const m of this.captureMats.values()) m.dispose();
     this.hidden.dispose();
     this.quad.geometry.dispose();

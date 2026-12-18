@@ -19,6 +19,11 @@ import {
   type DitherTile,
   type DotsParams,
   type BlobsParams,
+  TONE_MAX_STOPS,
+  TONE_PRESETS,
+  TONE_DARK_STOPS,
+  type ToneParams,
+  type ToneStop,
   type EffectKind,
   type EffectTarget,
   type HeadPixelsParams,
@@ -60,6 +65,10 @@ function readParams() {
         ? { dither: { ...HEAD_PIXELS_DEFAULTS.dither, partPatterns: q.get("pp") === "1", ...(q.get("ground") === "black" ? { ditherGround: "black" as const, greenGround: "black" as const } : {}) } }
         : {}),
       ...(VIEWS.includes(q.get("view") as HeadPixelsView) ? { view: q.get("view") as HeadPixelsView } : {}),
+      ...(q.get("tv") === "mapped" ? { tone: { ...HEAD_PIXELS_DEFAULTS.tone, toneView: "mapped" as const } } : {}),
+      ...(q.get("melt") === "0"
+        ? { blobs: { ...HEAD_PIXELS_DEFAULTS.blobs, melt: false }, blobPixel: { ...HEAD_PIXELS_DEFAULTS.blobPixel, melt: false } }
+        : {}),
     },
   };
 }
@@ -189,6 +198,10 @@ export default function BloomLab() {
   const blobKey = effect.effect === "blob-pixel" ? "blobPixel" : "blobs";
   const blobs = effect[blobKey];
   const setBlobs = (patch: Partial<BlobsParams>) => setEffect((e) => ({ ...e, [blobKey]: { ...e[blobKey], ...patch } }));
+  const tone = effect.tone;
+  const setTone = (patch: Partial<ToneParams>) => setEffect((e) => ({ ...e, tone: { ...e.tone, ...patch } }));
+  // Editing a stop makes the ramp custom.
+  const setStops = (stops: ToneStop[]) => setTone({ stops, preset: "custom" });
 
   return (
     <div className="relative h-full w-full">
@@ -448,7 +461,7 @@ export default function BloomLab() {
                       <option value="wander">wander</option>
                     </select>
                   </label>
-                  {(["faces", "showCells", "showHotspot", "showField"] as const).map((k) => (
+                  {(["melt", "faces", "showCells", "showHotspot", "showField"] as const).map((k) => (
                     <label key={k} className="flex items-center justify-between">
                       <span>{k}</span>
                       <input type="checkbox" checked={blobs[k]} onChange={(e) => setBlobs({ [k]: e.target.checked })} />
@@ -456,6 +469,141 @@ export default function BloomLab() {
                   ))}
                   <button type="button" className={button} onClick={() => void navigator.clipboard.writeText(JSON.stringify(blobs, null, 2))}>
                     copy blobs params
+                  </button>
+                </div>
+              </details>
+            )}
+            {effect.effect === "tone" && (
+              <details open className="flex flex-col gap-2 border border-white/20 p-2">
+                <summary className="cursor-pointer">TONE</summary>
+                <div className="mt-2 flex flex-col gap-2">
+                  <label className="flex items-center justify-between">
+                    <span>toneView</span>
+                    <select className="bg-black" value={tone.toneView} onChange={(e) => setTone({ toneView: e.target.value as ToneParams["toneView"] })}>
+                      <option value="grey">greyscale tone</option>
+                      <option value="mapped">gradient-mapped</option>
+                    </select>
+                  </label>
+                  <span className="opacity-60">lengths in CSS px; key light is its own (not lightAzimuth below)</span>
+                  <label className="flex items-center justify-between">
+                    <span>shadowsOn (cast shadows)</span>
+                    <input type="checkbox" checked={tone.shadowsOn} onChange={(e) => setTone({ shadowsOn: e.target.checked })} />
+                  </label>
+                  {(
+                    [
+                      ["depthEdgeThreshold", 0.002, 0.1, 0.001],
+                      ["normalBlur", 0, 20, 0.5],
+                      ["keyAzimuth", -180, 180, 1],
+                      ["keyElevation", -30, 90, 1],
+                      ["keyStrength", 0, 1, 0.01],
+                      ["localLight", 0, 1, 0.01],
+                      ["localScale", 5, 80, 1],
+                      ["localCentre", 0, 1, 0.01],
+                      ["localGain", 0, 5, 0.05],
+                      ["faceShading", 0, 1, 0.01],
+                      ["facetMix", 0, 1, 0.01],
+                      ["highlightStrength", 0, 1, 0.01],
+                      ["highlightSize", 0, 1, 0.01],
+                      ["shadowStrength", 0, 1, 0.01],
+                      ["shadowSoftness", 0, 8, 0.25],
+                      ["throatDarken", 0, 1, 0.01],
+                      ["throatRadius", 0.05, 1.5, 0.01],
+                      ["aoLargeRadius", 0, 120, 1],
+                      ["centreSoften", 0, 1, 0.01],
+                      ["centreRadius", 0.1, 1, 0.01],
+                      ["rimStrength", 0, 1, 0.01],
+                      ["rimWidth", 0, 20, 0.5],
+                      ["aoStrength", 0, 1, 0.01],
+                      ["aoRadius", 1, 40, 0.5],
+                      ["petalGradient", 0, 1, 0.01],
+                      ["albedoWeight", 0, 1, 0.01],
+                      ["exposure", 0, 2, 0.01],
+                      ["contrast", 0, 3, 0.01],
+                      ["toneBlur", 0, 12, 0.5],
+                      ["stamenTone", 0, 1, 0.01],
+                      ["stemTone", 0, 1, 0.01],
+                      ["leafTone", 0, 1, 0.01],
+                      ["toneMin", 0, 1, 0.01],
+                      ["toneMax", 0, 1, 0.01],
+                      ["toneGamma", 0.2, 3, 0.01],
+                      ["grainAmount", 0, 0.2, 0.005],
+                      ["grainSize", 0.5, 4, 0.5],
+                    ] as const
+                  ).map(([k, min, max, step]) => (
+                    <Slider key={k} label={k} min={min} max={max} step={step} value={tone[k]} onChange={(v) => setTone({ [k]: v })} />
+                  ))}
+                  <span className="opacity-60 border-t border-white/20 pt-2">gradient map</span>
+                  <label className="flex items-center justify-between">
+                    <span>preset</span>
+                    <select
+                      className="bg-black"
+                      value={tone.preset}
+                      onChange={(e) => {
+                        const stops = TONE_PRESETS[e.target.value];
+                        if (stops) setTone({ preset: e.target.value, stops: stops.map((x) => ({ ...x })) });
+                      }}
+                    >
+                      {Object.keys(TONE_PRESETS).map((k) => (
+                        <option key={k} value={k}>
+                          {k}
+                        </option>
+                      ))}
+                      {tone.preset === "custom" && <option value="custom">custom</option>}
+                    </select>
+                  </label>
+                  <div
+                    className="h-3 w-full"
+                    style={{
+                      background: `linear-gradient(to right, ${[...tone.stops]
+                        .sort((a, b) => a.pos - b.pos)
+                        .map((x) => `${x.color} ${(x.pos * 100).toFixed(1)}%`)
+                        .join(", ")})`,
+                    }}
+                  />
+                  {tone.stops.map((stop, i) => (
+                    <div key={i} className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        className="w-14 bg-black"
+                        min={0}
+                        max={100}
+                        step={1}
+                        value={Math.round(stop.pos * 1000) / 10}
+                        onChange={(e) => setStops(tone.stops.map((x, j) => (j === i ? { ...x, pos: Math.min(1, Math.max(0, Number(e.target.value) / 100)) } : x)))}
+                      />
+                      <span>%</span>
+                      <input type="color" value={stop.color} onChange={(e) => setStops(tone.stops.map((x, j) => (j === i ? { ...x, color: e.target.value } : x)))} />
+                      <span className="opacity-60">{stop.color}</span>
+                      <button type="button" className="ml-auto opacity-60 hover:opacity-100" disabled={tone.stops.length <= 2} onClick={() => setStops(tone.stops.filter((_, j) => j !== i))}>
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    className={button}
+                    disabled={tone.stops.length >= TONE_MAX_STOPS}
+                    onClick={() => setStops([...tone.stops, { pos: 0.5, color: "#808080" }])}
+                  >
+                    add stop
+                  </button>
+                  <span className="opacity-60 border-t border-white/20 pt-2">petal shadows (instead of black)</span>
+                  <label className="flex items-center justify-between">
+                    <span>petalShadow</span>
+                    <span className="flex items-center gap-2">
+                      <span className="opacity-60">{tone.petalShadow}</span>
+                      <input type="color" value={tone.petalShadow} onChange={(e) => setTone({ petalShadow: e.target.value })} />
+                    </span>
+                  </label>
+                  <Slider label="petalShadowReach" min={0} max={1} step={0.01} value={tone.petalShadowReach} onChange={(v) => setTone({ petalShadowReach: v })} />
+                  <span className="opacity-60 border-t border-white/20 pt-2">dark ramp (stamens, stem, leaves)</span>
+                  <Slider label="darkTint" min={0} max={1} step={0.01} value={tone.darkTint} onChange={(v) => setTone({ darkTint: v })} />
+                  <StopsEditor stops={tone.darkStops} onChange={(darkStops) => setTone({ darkStops })} />
+                  <button type="button" className={button} onClick={() => setTone({ darkStops: TONE_DARK_STOPS.map((x) => ({ ...x })) })}>
+                    reset dark ramp
+                  </button>
+                  <button type="button" className={button} onClick={() => void navigator.clipboard.writeText(JSON.stringify(tone, null, 2))}>
+                    copy params as JSON
                   </button>
                 </div>
               </details>
@@ -572,6 +720,50 @@ export default function BloomLab() {
         </div>
       )}
     </div>
+  );
+}
+
+/** A gradient ramp's stops: a preview strip, each stop's position (%) and colour, add and remove. */
+function StopsEditor({ stops, onChange }: { stops: ToneStop[]; onChange: (stops: ToneStop[]) => void }) {
+  return (
+    <>
+      <div
+        className="h-3 w-full"
+        style={{
+          background: `linear-gradient(to right, ${[...stops]
+            .sort((a, b) => a.pos - b.pos)
+            .map((x) => `${x.color} ${(x.pos * 100).toFixed(1)}%`)
+            .join(", ")})`,
+        }}
+      />
+      {stops.map((stop, i) => (
+        <div key={i} className="flex items-center gap-2">
+          <input
+            type="number"
+            className="w-14 bg-black"
+            min={0}
+            max={100}
+            step={1}
+            value={Math.round(stop.pos * 1000) / 10}
+            onChange={(e) => onChange(stops.map((x, j) => (j === i ? { ...x, pos: Math.min(1, Math.max(0, Number(e.target.value) / 100)) } : x)))}
+          />
+          <span>%</span>
+          <input type="color" value={stop.color} onChange={(e) => onChange(stops.map((x, j) => (j === i ? { ...x, color: e.target.value } : x)))} />
+          <span className="opacity-60">{stop.color}</span>
+          <button type="button" className="ml-auto opacity-60 hover:opacity-100" disabled={stops.length <= 2} onClick={() => onChange(stops.filter((_, j) => j !== i))}>
+            ×
+          </button>
+        </div>
+      ))}
+      <button
+        type="button"
+        className="border border-white/40 px-2 py-1 text-left hover:bg-white/10"
+        disabled={stops.length >= TONE_MAX_STOPS}
+        onClick={() => onChange([...stops, { pos: 0.5, color: "#808080" }])}
+      >
+        add stop
+      </button>
+    </>
   );
 }
 
