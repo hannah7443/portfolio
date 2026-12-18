@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { PANEL_COMMON, PANEL_VERT } from "../../lib/shaders/flowerPanels/panelCommon";
+import { DOT_GLYPH_GLSL, DOT_GLYPH_LEVELS } from "../../lib/shared/dotGlyphs";
 import { NOISE_PERM } from "../../lib/shared/random";
 import { COLORS, isAnther, isHeadPart, isPetal, isStemOrLeaf, isStemPart } from "./lily";
 
@@ -30,8 +31,8 @@ export type EffectTarget = "head" | "all";
 
 export type ColourMode = "mono" | "parts";
 /** Which effect draws the flower. Every one uses the same capture, cell grid, light and tones. */
-export type EffectKind = "pixels" | "dither";
-export const EFFECT_KINDS: EffectKind[] = ["pixels", "dither"];
+export type EffectKind = "pixels" | "dither" | "dots";
+export const EFFECT_KINDS: EffectKind[] = ["pixels", "dither", "dots"];
 
 /**
  * DITHER's tiles: 4×4 dot patterns, bit (y * 4 + x) set where the dot is on. One per ladder step,
@@ -110,7 +111,7 @@ export type DitherLook = {
   albedoFloor: number;
   /** With `bayer`: farther surfaces darker, up to this much (the archived panel's depth darkening). */
   depthDarken: number;
-  /** With `bayer`: how often a small motif (ring, cross, checker clump) is stamped into solid areas, ink against the area (0 = none … 1 = every motif cell). */
+  /** With `bayer`: how often a small motif (ring, cross, checker clump) is stamped on the petals: ink against solid areas, black on a clear white cell in patterned ones (0 = none … 1 = every motif cell). */
   motifs: number;
   /** With `bayer`: the stem and leaves use the archived panel's dither (as in dither-prev.png) on dots half the size; this scales their shade (0.5 = about the reference's density, lower darker, higher lighter; never solid either way). */
   stemShade: number;
@@ -118,6 +119,10 @@ export type DitherLook = {
   stemNoise: number;
   /** With `bayer`: the stem alone (not the leaves) at this share of that shade, so it sits darker than the flower above it. */
   stemOnly: number;
+  /** Mono, with solid stamens: lifts the stamen tips (anthers) toward white so they pop against the dark centre (0 = as PIXELS draws them … 1 = white). */
+  tipPop: number;
+  /** With `bayer`: the petal marks' pixel size, CSS px (the dither dot is ditherScale); bigger reads bolder. */
+  motifPx: number;
   /** With `bayer`: how much of the half-tone areas becomes diagonal hatch instead of checker, in noise patches (the stem and leaves get more). */
   hatch: number;
 };
@@ -131,6 +136,37 @@ export type DitherParams = {
   /** `parts`: what's behind the pattern, the part's shadow colour or black: for the flower (petals, stamens) and for the stem and leaves. (Mono is always white on black.) */
   ditherGround: "shadow" | "black";
   greenGround: "shadow" | "black";
+};
+/**
+ * DOTS: one glyph per cell from the name's ladder (lib/shared/dotGlyphs.ts), picked by the cell's
+ * tone (DITHER's shading) through DOTS' own curve. Mono spreads the petals over the whole ladder;
+ * parts keeps DITHER's parts curve and draws the glyphs with no ground behind them. Pops step
+ * single cells through the ladder now and then.
+ */
+/** DOTS' own tone, per colour mode: the curve before the six glyphs, and a slow per-cell jitter. */
+export type DotsTone = {
+  blackPoint: number;
+  whitePoint: number;
+  contrast: number;
+  /** How far a slow noise moves each cell's tone (0 = none), so neighbouring cells of one shade spread over a few glyphs. */
+  jitter: number;
+};
+export type DotsParams = {
+  /** The tone for each colour mode (the one showing is used). */
+  tone: Record<ColourMode, DotsTone>;
+  /** Stem and leaves: their glyphs at this share of the cell, and only the first this-many glyphs of the ladder (2–6), so they read apart from the petals. */
+  partGlyphScale: number;
+  partGlyphLevels: number;
+  /** Stem and leaves: added to their tone, and never an empty cell, so they stay visible below the petals. */
+  partToneLift: number;
+  /** Stamens as solid steps (as DITHER and PIXELS draw them) rather than glyphs. */
+  solidStamens: boolean;
+  /** Pops: each cell on its own timer, `popRate` pops a second (per cell); a pop steps up `popOvershoot` levels, down to empty, holds empty `popHold` ms, then steps back up, one glyph per tick at `tickHz`. Off with prefers-reduced-motion. */
+  popsOn: boolean;
+  popRate: number;
+  popOvershoot: number;
+  popHold: number;
+  tickHz: number;
 };
 export type RampId = "petal" | "green" | "stalk" | "tip";
 /** A part's colours at the darkest and lightest step, "#rrggbb" (sRGB). */
@@ -179,6 +215,7 @@ export type HeadPixelsParams = {
   petalShadowTint: number;
   effect: EffectKind;
   dither: DitherParams;
+  dots: DotsParams;
   target: EffectTarget;
   view: HeadPixelsView;
 };
@@ -269,7 +306,7 @@ export const HEAD_PIXELS_DEFAULTS: HeadPixelsParams = {
         ditherScale: 2,
         patternSteps: 3,
         ditherBlackPoint: 0,
-        ditherWhitePoint: 0.88,
+        ditherWhitePoint: 0.64,
         ditherContrast: 1.2,
         tiles: {
           3: ["empty", "dense checker", "solid"],
@@ -283,10 +320,12 @@ export const HEAD_PIXELS_DEFAULTS: HeadPixelsParams = {
         thresholdDrift: 0.2,
         albedoFloor: 0.45,
         depthDarken: 0.6,
-        motifs: 0.35,
+        motifs: 0.45,
         stemShade: 0.65,
         stemNoise: 0.3,
         stemOnly: 0.55,
+        tipPop: 0,
+        motifPx: 2,
         hatch: 0.35,
       },
       parts: {
@@ -311,12 +350,31 @@ export const HEAD_PIXELS_DEFAULTS: HeadPixelsParams = {
         stemShade: 1,
         stemNoise: 0,
         stemOnly: 1,
+        tipPop: 0,
+        motifPx: 2,
         hatch: 0,
       },
     },
     partPatterns: false,
     ditherGround: "shadow",
     greenGround: "black",
+  },
+  dots: {
+    tone: {
+      // Mono: a wide curve and some jitter, so the petals use every glyph, not mostly filled discs.
+      mono: { blackPoint: 0.2, whitePoint: 0.75, contrast: 1, jitter: 0.25 },
+      // Parts: DITHER's parts curve.
+      parts: { blackPoint: 0.3, whitePoint: 0.8, contrast: 1.2, jitter: 0 },
+    },
+    partGlyphScale: 0.7,
+    partGlyphLevels: 4,
+    partToneLift: 0.3,
+    solidStamens: true,
+    popsOn: true,
+    popRate: 0.05,
+    popOvershoot: 1,
+    popHold: 250,
+    tickHz: 12,
   },
   target: "all",
   view: "final",
@@ -392,7 +450,7 @@ uniform vec3 uRampShadow[4];    // sRGB: petal, green (stem + leaves), stalk, ti
 uniform vec3 uRampHighlight[4];
 uniform vec3 uPetalBase;        // sRGB: the petal colour at full bloom (the rig tints the bud toward the stem's)
 uniform vec3 uGreenBase;        // sRGB: the stem colour
-#ifdef EFFECT_DITHER
+#if defined(EFFECT_DITHER) || defined(EFFECT_DOTS)
 uniform float uDitherPx;
 uniform float uThresholdDrift;
 uniform vec3 uDitherCurve;    // black point, white point, contrast
@@ -406,6 +464,8 @@ uniform float uMotifs;
 uniform float uStemShade;
 uniform float uStemNoise;
 uniform float uStemOnly;
+uniform float uTipPop;
+uniform float uMotifPx;
 uniform float uHatch;
 // dither-prev.png's small marks, 4×4 (bit y*4+x): a ring, an x, a checker clump, a plus.
 const int MOTIFS[4] = int[4](0x6996, 0x0A4A, 0x5A5A, 0x0272);
@@ -422,6 +482,45 @@ uniform int uPartPatterns;
 uniform int uPartTiles[18];   // petal, stem, leaf families, 6 each
 uniform int uDitherGround;    // flower parts: 0 shadow colour, 1 black
 uniform int uGreenGround;     // stem and leaves
+#endif
+#ifdef EFFECT_DOTS
+${DOT_GLYPH_GLSL}
+uniform float uPartGlyphScale;
+uniform int uPartGlyphLevels;
+uniform float uPartToneLift;
+uniform int uDotsSolidStamens;
+uniform float uPopRate;       // pops a second per cell (0 = off)
+uniform float uPopOvershoot;  // levels
+uniform float uPopHoldTicks;
+uniform float uTickHz;
+uniform vec3 uDotsCurve;      // black point, white point, contrast
+uniform float uDotsJitter;
+/**
+ * A cell's glyph level now: its base level, or partway through a pop. Each cell has its own timer
+ * (one pop per 1/uPopRate s, at a hashed time in each period), so cells never pop together. A pop,
+ * one glyph per tick: up to base + overshoot, down to empty, hold, back up to base.
+ */
+int popLevel(vec2 cell, int base, int maxLevel) {
+  if (uPopRate <= 0.0) return base;
+  float period = 1.0 / uPopRate;
+  float tq = floor(uTime * uTickHz) / uTickHz;
+  int peak = min(maxLevel, base + int(uPopOvershoot));
+  int hold = int(uPopHoldTicks);
+  float dur = float((peak - base) + peak + hold + base) / uTickHz;
+  float u = tq / period + hash12(cell + uSeed * 7.0);
+  float k = floor(u);
+  float e = fract(u) * period - hash12(cell * 1.31 + k * 7.13 + uSeed) * max(period - dur, 0.0);
+  if (e < 0.0 || e >= dur) return base;
+  int i = int(floor(e * uTickHz + 1e-3));
+  int up = peak - base;
+  if (i < up) return base + i + 1;
+  i -= up;
+  if (i < peak) return peak - 1 - i;
+  i -= peak;
+  if (i < hold) return 0;
+  i -= hold;
+  return min(base, i + 1);
+}
 #endif
 uniform vec2 uStatsOrigin; // STATS: the first cell, and every uStatsStride-th one after it
 uniform float uStatsStride;
@@ -578,8 +677,9 @@ void main() {
   bool green = part == ${PART.stem} || part == ${PART.leaf};
   vec3 ground = (green ? uGreenGround : uDitherGround) == 1 ? vec3(0.0) : lo;
   if (stamen && (uSolidStamens == 1 || uPartPatterns == 1)) {
-    // Stamens: solid steps, as PIXELS draws them.
-    fragColor = vec4(mix(lo, hi, tone), 1.0);
+    // Stamens: solid steps, as PIXELS draws them; the tips lifted toward white (mono) to pop.
+    float st = part == ${PART.tip} && uColourMode == 0 ? mix(tone, 1.0, uTipPop) : tone;
+    fragColor = vec4(mix(lo, hi, st), 1.0);
     return;
   }
   if (uPartPatterns == 1) {
@@ -606,12 +706,25 @@ void main() {
     }
     // Motifs: one 4×4 mark per 6×6-dot cell where the hash picks it, in solid areas only, inked
     // against the area (black on white, white on black).
-    vec2 mc = floor(dot / 6.0);
-    ivec2 mq = ivec2(dot - mc * 6.0) - 1;
+    // Drawn on their own grid (uMotifPx per mark pixel), so they can be bolder than the dither dots.
+    vec2 md = floor((px - uAnchor) / max(uMotifPx, 1.0));
+    vec2 mc = floor(md / 6.0);
+    ivec2 mq = ivec2(md - mc * 6.0) - 1;
     float h = hash12(mc + uSeed * 13.0);
-    if (!midTone && !stemTexture && h < uMotifs && all(greaterThanEqual(mq, ivec2(0))) && all(lessThan(mq, ivec2(4)))) {
+    // They drift with the threshold: the same slow noise that moves the dither decides, cell by
+    // cell, whether a mark shows, so marks come and go as the patterns shift around them.
+    float mn = noise3(vec3((mc * 6.0 + 3.0) * max(uMotifPx, 1.0) / max(uDitherPx, 1.0) * 0.12, uTime * 0.2 + uSeed));
+    if (!stemTexture && h < uMotifs + mn * 0.6) {
       int m = MOTIFS[int(hash12(mc * 1.7 + 3.1) * 4.0) & 3];
-      if (((m >> (mq.y * 4 + mq.x)) & 1) == 1) on = tq < 0.5;
+      bool inMark = all(greaterThanEqual(mq, ivec2(0))) && all(lessThan(mq, ivec2(4)));
+      bool ink = inMark && ((m >> (mq.y * 4 + mq.x)) & 1) == 1;
+      if (!midTone) {
+        if (ink) on = tq < 0.5;
+      } else {
+        // In checker and hatch the mark gets a clear white cell around it (black ink on white),
+        // so it reads there too instead of disappearing into the pattern.
+        on = !ink;
+      }
     }
   }
   if (stemTexture) {
@@ -640,6 +753,37 @@ void main() {
     on = sh > thr;
   }
   fragColor = vec4(on ? hi : ground, 1.0);
+#elif defined(EFFECT_DOTS)
+  // One glyph per cell: the tone through DITHER's curve (the same contrast), quantized to the
+  // ladder's six levels; white on black in mono, the part's ramp in parts.
+  float dv = uBayer == 1 ? bayerShade(c) + (edge && !stamen ? uEdgeAmount : 0.0) : v;
+  dv += uDotsJitter * noise3(vec3(cell * 0.45, uTime * 0.05 + uSeed + 19.0));
+  float t = clamp((dv - uDotsCurve.x) / max(uDotsCurve.y - uDotsCurve.x, 1e-3), 0.0, 1.0);
+  t = clamp((t - 0.5) * uDotsCurve.z + 0.5, 0.0, 1.0);
+  bool green = part == ${PART.stem} || part == ${PART.leaf};
+  vec3 ground = (green ? uGreenGround : uDitherGround) == 1 ? vec3(0.0) : lo;
+  if (stamen && uDotsSolidStamens == 1) {
+    fragColor = vec4(mix(lo, hi, tone), 1.0);
+    return;
+  }
+  // Stem and leaves: the first few glyphs only, smaller.
+  int n = green ? clamp(uPartGlyphLevels, 2, ${DOT_GLYPH_LEVELS}) : ${DOT_GLYPH_LEVELS};
+  if (green) t = clamp(t + uPartToneLift, 0.0, 1.0);
+  int base = min(n - 1, int(floor(t * float(n))));
+  if (green) base = max(base, 1); // stem and leaves: always at least a small ring
+  int level = popLevel(cell, base, n - 1);
+  float sc = green ? uPartGlyphScale : 1.0;
+  vec2 gp = ((px - uAnchor) / uCellPx - (cell + 0.5)) / sc;
+  // Strokes and the centre dot at least 1 CSS px; edges softened over about a device pixel.
+  float minPx = 1.0 / (uCellPx * sc);
+  float hw = 0.5 * max(DG_STROKE, minPx);
+  float aa = 0.5 * fwidth(gp.x);
+  float cov = dotGlyph(gp, level, hw, minPx, aa);
+  // Parts: just the glyphs, nothing behind them. Mono: white on the black ground.
+  if (uColourMode == 1) {
+    if (cov <= 0.0) discard;
+    fragColor = vec4(hi, cov);
+  } else fragColor = vec4(mix(ground, hi, cov), 1.0);
 #else
   fragColor = vec4(mix(lo, hi, tone), 1.0);
 #endif
@@ -703,6 +847,10 @@ export class HeadPixels {
   private readonly light = new THREE.Vector3();
   private readonly colour = new THREE.Color();
   private memberTarget: EffectTarget | null = null;
+  /** prefers-reduced-motion: DOTS pops stay off. */
+  private reducedMotion = false;
+  private readonly motionQuery = typeof window === "undefined" ? null : window.matchMedia("(prefers-reduced-motion: reduce)");
+  private readonly onMotion = () => (this.reducedMotion = !!this.motionQuery?.matches);
 
   constructor(private readonly root: THREE.Object3D) {
     this.target = new THREE.WebGLRenderTarget(1, 1, { count: 2, type: THREE.UnsignedByteType, depthBuffer: true });
@@ -715,6 +863,8 @@ export class HeadPixels {
     this.target.depthTexture.minFilter = THREE.NearestFilter;
     this.target.depthTexture.magFilter = THREE.NearestFilter;
     this.capCam.layers.set(EFFECT_LAYER);
+    this.onMotion();
+    this.motionQuery?.addEventListener("change", this.onMotion);
 
     // The grid's anchor: the top of the stem, which the bloom rig scales the head about, so it stays
     // put as the flower opens.
@@ -751,7 +901,19 @@ export class HeadPixels {
       uStemShade: { value: 1 },
       uStemNoise: { value: 0 },
       uStemOnly: { value: 1 },
+      uTipPop: { value: 0 },
+      uMotifPx: { value: 2 },
       uHatch: { value: 0 },
+      uPartGlyphScale: { value: 0.7 },
+      uPartGlyphLevels: { value: 4 },
+      uPartToneLift: { value: 0 },
+      uDotsSolidStamens: { value: 1 },
+      uPopRate: { value: 0 },
+      uPopOvershoot: { value: 1 },
+      uPopHoldTicks: { value: 3 },
+      uTickHz: { value: 12 },
+      uDotsCurve: { value: new THREE.Vector3(0.15, 1.05, 1) },
+      uDotsJitter: { value: 0 },
       uColor: { value: this.target.textures[0] },
       uNormal: { value: this.target.textures[1] },
       uDepth: { value: this.target.depthTexture },
@@ -1054,10 +1216,25 @@ export class HeadPixels {
     u.uStemShade.value = look.stemShade;
     u.uStemNoise.value = look.stemNoise;
     u.uStemOnly.value = look.stemOnly;
+    u.uTipPop.value = look.tipPop;
+    u.uMotifPx.value = look.motifPx;
     u.uHatch.value = look.hatch;
     u.uPartPatterns.value = d.partPatterns ? 1 : 0;
     u.uDitherGround.value = d.ditherGround === "black" ? 1 : 0;
     u.uGreenGround.value = d.greenGround === "black" ? 1 : 0;
+    const dots = p.dots;
+    const tickHz = Math.max(1, dots.tickHz);
+    u.uPartGlyphScale.value = dots.partGlyphScale;
+    u.uPartGlyphLevels.value = Math.round(dots.partGlyphLevels);
+    u.uPartToneLift.value = dots.partToneLift;
+    u.uDotsSolidStamens.value = dots.solidStamens ? 1 : 0;
+    u.uPopRate.value = dots.popsOn && !this.reducedMotion ? Math.max(0, dots.popRate) : 0;
+    u.uPopOvershoot.value = Math.round(dots.popOvershoot);
+    u.uPopHoldTicks.value = Math.round((dots.popHold / 1000) * tickHz);
+    u.uTickHz.value = tickHz;
+    const dt = dots.tone[p.colourMode];
+    u.uDotsCurve.value.set(dt.blackPoint, dt.whitePoint, dt.contrast);
+    u.uDotsJitter.value = dt.jitter;
     // One quad over the bounds, grown by a cell so edge cells aren't cut off.
     u.uRect.value.set(rect.x - cell, rect.y - cell, rect.w + 2 * cell, rect.h + 2 * cell);
     u.uCapRect.value.set(rect.x, rect.y, rect.w, rect.h);
@@ -1112,6 +1289,7 @@ export class HeadPixels {
   dispose() {
     for (const { mesh } of this.members) mesh.layers.disable(EFFECT_LAYER);
     this.members.length = 0;
+    this.motionQuery?.removeEventListener("change", this.onMotion);
     // React's dev hot reload can reuse a disposed instance: make the next render rebuild the members
     // (and the GPU resources, which three recreates on use).
     this.memberTarget = null;

@@ -1,3 +1,4 @@
+import { DOT_GLYPH } from "../../../../lib/shared/dotGlyphs";
 import { derived } from "../grid";
 import { noise } from "../random";
 import type { Letter, Renderer, StyleDef } from "../types";
@@ -40,10 +41,10 @@ const WARP_SPEED = 0.6;
 /** Hysteresis: a cell only leaves its level once the field is this far past the boundary, which damps single-frame flicker. */
 const HYSTERESIS = 0.03;
 
-/** Glyph geometry in cell units (cell = 1). */
-const G = { ringSmall: 0.26, ringLarge: 0.42, stroke: 0.05, dot: 0.07, arcR: 0.17, disc: 0.45 };
-const ARC_START = (50 * Math.PI) / 180; // inner "c": gap facing right
-const ARC_END = (310 * Math.PI) / 180;
+/** Glyph geometry in cell units (cell = 1), shared with the flower's DOTS (lib/shared/dotGlyphs.ts). */
+const G = DOT_GLYPH;
+const ARC_START = (G.arcStartDeg * Math.PI) / 180; // inner "c": gap facing right
+const ARC_END = (G.arcEndDeg * Math.PI) / 180;
 
 /** Per filled cell: position and its zero-mean structure bias (rim + lower). */
 type CellField = { r: number; c: number; bias: number }[];

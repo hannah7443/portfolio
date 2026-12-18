@@ -17,6 +17,7 @@ import {
   type DitherLook,
   type DitherParams,
   type DitherTile,
+  type DotsParams,
   type EffectKind,
   type EffectTarget,
   type HeadPixelsParams,
@@ -182,6 +183,7 @@ export default function BloomLab() {
       dither: { ...e.dither, look: { ...e.dither.look, [e.colourMode]: { ...e.dither.look[e.colourMode], ...patch } } },
     }));
   const setDither = (patch: Partial<DitherParams>) => setEffect((e) => ({ ...e, dither: { ...e.dither, ...patch } }));
+  const setDots = (patch: Partial<DotsParams>) => setEffect((e) => ({ ...e, dots: { ...e.dots, ...patch } }));
 
   return (
     <div className="relative h-full w-full">
@@ -255,6 +257,14 @@ export default function BloomLab() {
                 <summary className="cursor-pointer">DITHER</summary>
                 <div className="mt-2 flex flex-col gap-2">
                   <span className="opacity-60">look for {effect.colourMode}</span>
+                  {/* Copies this mode's settings as JSON, to paste into HEAD_PIXELS_DEFAULTS (headPixels.ts). */}
+                  <button
+                    type="button"
+                    className={button}
+                    onClick={() => void navigator.clipboard.writeText(JSON.stringify(look, null, 2))}
+                  >
+                    copy {effect.colourMode} look
+                  </button>
                   {(
                     [
                       ["ditherBlackPoint", 0, 1],
@@ -280,9 +290,11 @@ export default function BloomLab() {
                       <Slider label="albedoFloor (bayer)" min={0} max={1} step={0.01} value={look.albedoFloor} onChange={(v) => setLook({ albedoFloor: v })} />
                       <Slider label="depthDarken (bayer)" min={0} max={1} step={0.01} value={look.depthDarken} onChange={(v) => setLook({ depthDarken: v })} />
                       <Slider label="motifs (bayer)" min={0} max={1} step={0.01} value={look.motifs} onChange={(v) => setLook({ motifs: v })} />
+                      <Slider label="mark size px (bayer)" min={1} max={5} step={0.5} value={look.motifPx} onChange={(v) => setLook({ motifPx: v })} />
                       <Slider label="stem+leaf shade (bayer)" min={0} max={1} step={0.01} value={look.stemShade} onChange={(v) => setLook({ stemShade: v })} />
                       <Slider label="stemNoise (bayer)" min={0} max={0.6} step={0.01} value={look.stemNoise} onChange={(v) => setLook({ stemNoise: v })} />
                       <Slider label="stem only (bayer)" min={0.2} max={1} step={0.01} value={look.stemOnly} onChange={(v) => setLook({ stemOnly: v })} />
+                      <Slider label="tip pop (solid stamens)" min={0} max={1} step={0.01} value={look.tipPop} onChange={(v) => setLook({ tipPop: v })} />
                       <Slider label="hatch (bayer)" min={0} max={1} step={0.01} value={look.hatch} onChange={(v) => setLook({ hatch: v })} />
                     </>
                   )}
@@ -336,6 +348,53 @@ export default function BloomLab() {
                       <option value="black">black</option>
                     </select>
                   </label>
+                </div>
+              </details>
+            )}
+            {effect.effect === "dots" && (
+              <details open className="flex flex-col gap-2 border border-white/20 p-2">
+                <summary className="cursor-pointer">DOTS</summary>
+                <div className="mt-2 flex flex-col gap-2">
+                  <span className="opacity-60">tone for {effect.colourMode} (cell: cellSize below)</span>
+                  {(
+                    [
+                      ["blackPoint", 0, 1, 0.01],
+                      ["whitePoint", 0.2, 1.5, 0.01],
+                      ["contrast", 0.5, 2, 0.05],
+                      ["jitter", 0, 0.5, 0.01],
+                    ] as const
+                  ).map(([k, min, max, step]) => (
+                    <Slider
+                      key={k}
+                      label={k}
+                      min={min}
+                      max={max}
+                      step={step}
+                      value={effect.dots.tone[effect.colourMode][k]}
+                      onChange={(v) =>
+                        setDots({ tone: { ...effect.dots.tone, [effect.colourMode]: { ...effect.dots.tone[effect.colourMode], [k]: v } } })
+                      }
+                    />
+                  ))}
+                  <Slider label="partGlyphScale" min={0.3} max={1} step={0.05} value={effect.dots.partGlyphScale} onChange={(v) => setDots({ partGlyphScale: v })} />
+                  <Slider label="partGlyphLevels" min={2} max={6} step={1} value={effect.dots.partGlyphLevels} onChange={(v) => setDots({ partGlyphLevels: v })} />
+                  <Slider label="partToneLift" min={0} max={0.8} step={0.01} value={effect.dots.partToneLift} onChange={(v) => setDots({ partToneLift: v })} />
+                  <label className="flex items-center justify-between">
+                    <span>solidStamens</span>
+                    <input type="checkbox" checked={effect.dots.solidStamens} onChange={(e) => setDots({ solidStamens: e.target.checked })} />
+                  </label>
+                  <span className="opacity-60 border-t border-white/20 pt-2">pops</span>
+                  <label className="flex items-center justify-between">
+                    <span>popsOn</span>
+                    <input type="checkbox" checked={effect.dots.popsOn} onChange={(e) => setDots({ popsOn: e.target.checked })} />
+                  </label>
+                  <Slider label="popRate (per cell /s)" min={0} max={0.5} step={0.01} value={effect.dots.popRate} onChange={(v) => setDots({ popRate: v })} />
+                  <Slider label="popOvershoot" min={0} max={2} step={1} value={effect.dots.popOvershoot} unit=" levels" onChange={(v) => setDots({ popOvershoot: v })} />
+                  <Slider label="popHold" min={0} max={1000} step={10} value={effect.dots.popHold} unit="ms" onChange={(v) => setDots({ popHold: v })} />
+                  <Slider label="tickHz" min={2} max={30} step={1} value={effect.dots.tickHz} onChange={(v) => setDots({ tickHz: v })} />
+                  <button type="button" className={button} onClick={() => void navigator.clipboard.writeText(JSON.stringify(effect.dots, null, 2))}>
+                    copy dots params
+                  </button>
                 </div>
               </details>
             )}
