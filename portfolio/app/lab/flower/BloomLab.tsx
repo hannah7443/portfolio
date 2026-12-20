@@ -11,6 +11,9 @@ import {
   petalShadow,
   withLightness,
   EFFECT_KINDS,
+  EFFECT_CELL_SIZE,
+  baseKind,
+  isToneOver,
   HEAD_PIXELS_DEFAULTS,
   HeadPixels,
   type ColourMode,
@@ -22,6 +25,10 @@ import {
   TONE_MAX_STOPS,
   TONE_PRESETS,
   TONE_DARK_STOPS,
+  TONE_STAMEN_STOPS,
+  TONE_CLEAN,
+  cloneClean,
+  type ToneCleanRamps,
   type ToneParams,
   type HeatParams,
   type ToneStop,
@@ -31,7 +38,8 @@ import {
   type RampId,
   type HeadPixelsView,
 } from "../../components/lily/headPixels";
-import { BLOOM_PRESETS, getBloomRig, isAnther, isPetal, MODEL_URL, prepareLily } from "../../components/lily/lily";
+import { isAnther, isPetal, MODEL_URL, prepareLily } from "../../components/lily/lily";
+import { setFlowerOpenness, stageAt, STAGES, type Stage } from "../../components/lily/flowerConfig";
 
 // The bloom rig (components/lily/lily.ts) with the PIXELS effect over the flower head
 // (components/lily/headPixels.ts), lit as on the homepage. URL params set the starting state (also
@@ -48,6 +56,9 @@ const CLOSE_MARGIN = 1;
 const VIEWS: HeadPixelsView[] = ["final", "colour", "normals", "depth"];
 const RAMP_IDS: RampId[] = ["petal", "green", "stalk", "tip"];
 
+/** An effect's saved cell size: its own, or the shared default. */
+const cellSizeOf = (k: EffectKind) => EFFECT_CELL_SIZE[k] ?? HEAD_PIXELS_DEFAULTS.cellSize;
+
 function readParams() {
   const q = new URLSearchParams(window.location.search);
   const o = Number(q.get("openness"));
@@ -55,10 +66,15 @@ function readParams() {
     openness: q.has("openness") && Number.isFinite(o) ? THREE.MathUtils.clamp(o, 0, 1) : 1,
     camera: (q.get("camera") === "home" ? "home" : "close") as CameraMode,
     ui: q.get("ui") !== "0",
+    // The stages pick the effect from the openness, unless ?fx= names one (or ?lock=0).
+    stageLock: !EFFECT_KINDS.includes(q.get("fx") as EffectKind) && q.get("lock") !== "0",
+    // Each effect's own cell size; ?cell= sets them all.
+    cellSizes: Object.fromEntries(
+      EFFECT_KINDS.map((k) => [k, q.has("cell") && Number.isFinite(Number(q.get("cell"))) ? Number(q.get("cell")) : cellSizeOf(k)]),
+    ) as Record<EffectKind, number>,
     effectOn: q.get("effect") !== "0",
     effect: {
       ...HEAD_PIXELS_DEFAULTS,
-      ...(q.has("cell") && Number.isFinite(Number(q.get("cell"))) ? { cellSize: Number(q.get("cell")) } : {}),
       ...(q.get("target") === "head" ? { target: "head" as const } : {}),
       ...(q.get("mode") === "parts" ? { colourMode: "parts" as const } : {}),
       ...(EFFECT_KINDS.includes(q.get("fx") as EffectKind) ? { effect: q.get("fx") as EffectKind } : {}),
@@ -66,8 +82,19 @@ function readParams() {
         ? { dither: { ...HEAD_PIXELS_DEFAULTS.dither, partPatterns: q.get("pp") === "1", ...(q.get("ground") === "black" ? { ditherGround: "black" as const, greenGround: "black" as const } : {}) } }
         : {}),
       ...(VIEWS.includes(q.get("view") as HeadPixelsView) ? { view: q.get("view") as HeadPixelsView } : {}),
-      ...(q.get("heat") === "1" ? { heat: { ...HEAD_PIXELS_DEFAULTS.heat, heatOn: true, heatView: q.get("hv") === "1" } } : {}),
-      ...(q.get("tv") === "mapped" ? { tone: { ...HEAD_PIXELS_DEFAULTS.tone, toneView: "mapped" as const } } : {}),
+      ...(q.get("heat") === "1"
+        ? { heat: { ...HEAD_PIXELS_DEFAULTS.heat, heatOn: true, heatView: q.get("hv") === "1", blobsOn: q.get("blobs") === "1" } }
+        : {}),
+      ...(q.get("tv") === "mapped" || q.get("tp")
+        ? {
+            tone: {
+              ...HEAD_PIXELS_DEFAULTS.tone,
+              ...(q.get("tv") === "mapped" ? { toneView: "mapped" as const } : {}),
+              ...(q.get("tp") ? { preset: q.get("tp") as string } : {}),
+              ...(TONE_PRESETS[q.get("tp") ?? ""] ? { stops: TONE_PRESETS[q.get("tp") as string].map((x) => ({ ...x })) } : {}),
+            },
+          }
+        : {}),
       ...(q.get("melt") === "0"
         ? { blobs: { ...HEAD_PIXELS_DEFAULTS.blobs, melt: false }, blobPixel: { ...HEAD_PIXELS_DEFAULTS.blobPixel, melt: false } }
         : {}),
@@ -103,14 +130,15 @@ function Lily({
     return gltf.scene;
   }, [gltf]);
   useEffect(() => {
-    getBloomRig(scene)?.setOpenness(openness);
+    setFlowerOpenness(scene, openness);
     scene.updateMatrixWorld(true);
     const b = headBox(scene, new THREE.Box3());
     const size = b.getSize(new THREE.Vector3());
     onSize({ w: Math.max(size.x, size.z), h: size.y });
   }, [scene, openness, onSize]);
-  // The model is cached and shared with the homepage scene: leave it in full bloom on the way out.
-  useEffect(() => () => getBloomRig(scene)?.setOpenness(1), [scene]);
+  // The model is cached and shared with the homepage scene: leave it in full bloom, the stem at its
+  // full height, on the way out.
+  useEffect(() => () => setFlowerOpenness(scene, 1, 1), [scene]);
   return (
     <>
       <primitive object={scene} />
@@ -208,7 +236,16 @@ export default function BloomLab() {
   const [camera, setCamera] = useState<CameraMode>(initial.camera);
   const [size, setSize] = useState<{ w: number; h: number } | null>(null);
   const [effectOn, setEffectOn] = useState(initial.effectOn);
-  const [effect, setEffect] = useState<HeadPixelsParams>(initial.effect);
+  const [effectState, setEffect] = useState<HeadPixelsParams>(initial.effect);
+  const [stages, setStages] = useState<Stage[]>(() => STAGES.map((st) => ({ ...st })));
+  const [stageLock, setStageLock] = useState(initial.stageLock);
+  const [cellSizes, setCellSizes] = useState(initial.cellSizes);
+  const stage = stageAt(stages, openness);
+  // The effect showing: the stage's (a hard cut at the midpoint between stages) or the one picked,
+  // at its own cell size.
+  const kind = stageLock ? stage.effect : effectState.effect;
+  const effect = useMemo(() => ({ ...effectState, effect: kind, cellSize: cellSizes[kind] }), [effectState, kind, cellSizes]);
+  const setStage = (i: number, patch: Partial<Stage>) => setStages((all) => all.map((st, j) => (j === i ? { ...st, ...patch } : st)));
   const set = (patch: Partial<HeadPixelsParams>) => setEffect((e) => ({ ...e, ...patch }));
   const setRamp = (id: RampId, end: "shadow" | "highlight", hex: string) =>
     setEffect((e) => ({ ...e, ramps: { ...e.ramps, [id]: { ...e.ramps[id], [end]: hex } } }));
@@ -269,13 +306,59 @@ export default function BloomLab() {
             />
           </label>
           <div className="grid grid-cols-2 gap-1">
-            {BLOOM_PRESETS.map((p) => (
-              <button key={p.id} type="button" className={button} onClick={() => setOpenness(p.openness)}>
-                {p.label}
-                <span className="block opacity-60">{p.openness}</span>
+            {stages.map((st, i) => (
+              <button
+                key={st.id}
+                type="button"
+                className={`${button} ${st === stage ? "bg-white/15" : ""}`}
+                onClick={() => {
+                  setOpenness(st.openness);
+                  if (!stageLock) set({ effect: st.effect });
+                }}
+              >
+                {i + 1}. {st.label}
+                <span className="block opacity-60">
+                  {st.openness} · {st.effect}
+                </span>
               </button>
             ))}
           </div>
+          <details className="flex flex-col gap-2 border border-white/20 p-2">
+            <summary className="cursor-pointer">STAGES</summary>
+            <div className="mt-2 flex flex-col gap-2">
+              <label className="flex items-center justify-between">
+                <span>stageLock</span>
+                <input type="checkbox" checked={stageLock} onChange={(e) => setStageLock(e.target.checked)} />
+              </label>
+              <span className="opacity-60">
+                {stageLock ? "the openness picks the effect (cut halfway between stages)" : "any effect at any openness: pick it below"}
+              </span>
+              {stages.map((st, i) => (
+                <div key={st.id} className="flex flex-col gap-1 border-t border-white/20 pt-2">
+                  <span>
+                    {i + 1}. {st.label}
+                  </span>
+                  <Slider label="openness" min={0} max={1} step={0.01} value={st.openness} onChange={(v) => setStage(i, { openness: v })} />
+                  <label className="flex items-center justify-between">
+                    <span>effect</span>
+                    <select className="bg-black" value={st.effect} onChange={(e) => setStage(i, { effect: e.target.value as EffectKind })}>
+                      {EFFECT_KINDS.map((k) => (
+                        <option key={k} value={k}>
+                          {k}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              ))}
+              <button type="button" className={button} onClick={() => void navigator.clipboard.writeText(JSON.stringify(stages, null, 2))}>
+                Copy STAGES as JSON
+              </button>
+              <button type="button" className={button} onClick={() => setStages(STAGES.map((st) => ({ ...st })))}>
+                reset stages
+              </button>
+            </div>
+          </details>
           <label className="flex items-center justify-between">
             <span>camera</span>
             <select className="bg-black" value={camera} onChange={(e) => setCamera(e.target.value as CameraMode)}>
@@ -290,7 +373,13 @@ export default function BloomLab() {
             </label>
             <label className="flex items-center justify-between">
               <span>effect</span>
-              <select className="bg-black" value={effect.effect} onChange={(e) => set({ effect: e.target.value as EffectKind })}>
+              <select
+                className="bg-black disabled:opacity-50"
+                value={effect.effect}
+                disabled={stageLock}
+                title={stageLock ? "set by the stage: turn stageLock off to pick" : undefined}
+                onChange={(e) => set({ effect: e.target.value as EffectKind })}
+              >
                 {EFFECT_KINDS.map((k) => (
                   <option key={k} value={k}>
                     {k}
@@ -298,10 +387,28 @@ export default function BloomLab() {
                 ))}
               </select>
             </label>
-            {effect.effect === "dither" && (
+            {baseKind(effect.effect) === "dither" && (
               <details open className="flex flex-col gap-2 border border-white/20 p-2">
                 <summary className="cursor-pointer">DITHER</summary>
                 <div className="mt-2 flex flex-col gap-2">
+                  {effect.effect === "dither-tone" && (
+                    <>
+                      <label className="flex items-center justify-between">
+                        <span>toneStyle</span>
+                        <select className="bg-black" value={effect.dither.toneStyle} onChange={(e) => setDither({ toneStyle: e.target.value as DitherParams["toneStyle"] })}>
+                          <option value="palette">palette (Figma)</option>
+                          <option value="tiles">tiles</option>
+                        </select>
+                      </label>
+                      {effect.dither.toneStyle === "palette" && (
+                        <>
+                          <span className="opacity-60">blocks: cellSize below; the settings under here are for tiles</span>
+                          <Slider label="paletteLevels" min={2} max={8} step={1} value={effect.dither.paletteLevels} onChange={(v) => setDither({ paletteLevels: v })} />
+                          <Slider label="palettePx" min={0.5} max={4} step={0.5} value={effect.dither.palettePx} unit="px" onChange={(v) => setDither({ palettePx: v })} />
+                        </>
+                      )}
+                    </>
+                  )}
                   <span className="opacity-60">look for {effect.colourMode}</span>
                   {/* Copies this mode's settings as JSON, to paste into HEAD_PIXELS_DEFAULTS (headPixels.ts). */}
                   <button
@@ -397,7 +504,7 @@ export default function BloomLab() {
                 </div>
               </details>
             )}
-            {effect.effect === "dots" && (
+            {baseKind(effect.effect) === "dots" && (
               <details open className="flex flex-col gap-2 border border-white/20 p-2">
                 <summary className="cursor-pointer">DOTS</summary>
                 <div className="mt-2 flex flex-col gap-2">
@@ -424,6 +531,9 @@ export default function BloomLab() {
                   ))}
                   <Slider label="partGlyphScale" min={0.3} max={1} step={0.05} value={effect.dots.partGlyphScale} onChange={(v) => setDots({ partGlyphScale: v })} />
                   <Slider label="partGlyphLevels" min={2} max={6} step={1} value={effect.dots.partGlyphLevels} onChange={(v) => setDots({ partGlyphLevels: v })} />
+                  {effect.effect === "dots-tone" && (
+                    <Slider label="greenColour" min={0} max={1} step={0.01} value={effect.dots.greenColour} onChange={(v) => setDots({ greenColour: v })} />
+                  )}
                   <Slider label="partToneLift" min={0} max={0.8} step={0.01} value={effect.dots.partToneLift} onChange={(v) => setDots({ partToneLift: v })} />
                   <label className="flex items-center justify-between">
                     <span>solidStamens</span>
@@ -444,7 +554,7 @@ export default function BloomLab() {
                 </div>
               </details>
             )}
-            {(effect.effect === "blobs" || effect.effect === "blob-pixel") && (
+            {(baseKind(effect.effect) === "blobs" || effect.effect === "blob-pixel") && (
               <details open className="flex flex-col gap-2 border border-white/20 p-2">
                 <summary className="cursor-pointer">{effect.effect === "blob-pixel" ? "BLOB-PIXEL" : "BLOBS"}</summary>
                 <div className="mt-2 flex flex-col gap-2">
@@ -501,7 +611,7 @@ export default function BloomLab() {
                 </div>
               </details>
             )}
-            {effect.effect === "tone" && (
+            {(effect.effect === "tone" || isToneOver(effect.effect)) && (
               <details open className="flex flex-col gap-2 border border-white/20 p-2">
                 <summary className="cursor-pointer">TONE</summary>
                 <div className="mt-2 flex flex-col gap-2">
@@ -560,8 +670,16 @@ export default function BloomLab() {
                   ).map(([k, min, max, step]) => (
                     <Slider key={k} label={k} min={min} max={max} step={step} value={tone[k]} onChange={(v) => setTone({ [k]: v })} />
                   ))}
+                  {isToneOver(effect.effect) && (
+                    <>
+                      <span className="opacity-60 border-t border-white/20 pt-2">{baseKind(effect.effect)} over tone</span>
+                      <Slider label={effect.effect === "dots-tone" ? "overGround (darkest dot colour)" : "overGround"} min={0} max={1} step={0.01} value={tone.overGround} onChange={(v) => setTone({ overGround: v })} />
+                    </>
+                  )}
+                  {effect.effect === "tone" && (
+                    <>
                   <span className="opacity-60 border-t border-white/20 pt-2">heat + swell (hover the flower)</span>
-                  {(["heatOn", "heatView"] as const).map((k) => (
+                  {(["heatOn", "heatSwirl", "shapeSwell", "heatView"] as const).map((k) => (
                     <label key={k} className="flex items-center justify-between">
                       <span>{k === "heatView" ? "heatView (debug: heat in grey)" : k}</span>
                       <input type="checkbox" checked={heat[k]} onChange={(e) => setHeat({ [k]: e.target.checked })} />
@@ -587,15 +705,47 @@ export default function BloomLab() {
                       ["swellDilate", 0, 2, 0.05],
                       ["swellSag", 0, 2, 0.05],
                       ["heatBrighten", 0, 0.5, 0.005],
+                      ["swirlAmount", 0, 1.5, 0.01],
+                      ["swirlScale", 0.5, 8, 0.1],
+                      ["swirlSpeed", 0, 1.5, 0.01],
+                      ["swirlTwist", 0, 10, 0.1],
                       ["heatSwell", 0, 30, 0.5],
                       ["heatSwellLight", 0, 1, 0.01],
+                      ["shapeMeltBlur", 1, 16, 0.5],
+                      ["shapeMelt", 0, 4, 0.05],
+                      ["shapeMeltRadius", 10, 300, 1],
+                      ["shapeDilate", 0, 1.8, 0.01],
+                      ["shapeWobble", 0, 1, 0.01],
+                      ["shapeSag", 0, 3, 0.05],
+                      ["shapeSeam", 0, 1, 0.01],
                     ] as const
                   ).map(([k, min, max, step]) => (
                     <Slider key={k} label={k} min={min} max={max} step={step} value={heat[k]} onChange={(v) => setHeat({ [k]: v })} />
                   ))}
+                  <span className="opacity-60 border-t border-white/20 pt-2">blobs (over the swell)</span>
+                  <label className="flex items-center justify-between">
+                    <span>blobsOn</span>
+                    <input type="checkbox" checked={heat.blobsOn} onChange={(e) => setHeat({ blobsOn: e.target.checked })} />
+                  </label>
+                  {(
+                    [
+                      ["blobCell", 4, 40, 1],
+                      ["blobThreshold", 0.01, 1, 0.01],
+                      ["blobCorner", 0, 0.5, 0.01],
+                      ["blobMerge", 0, 1, 0.01],
+                      ["blobHotShift", 0, 0.5, 0.005],
+                      ["blobEdge", 0, 1, 0.01],
+                      ["blobGrowSteps", 1, 8, 1],
+                      ["blobGrowTime", 0, 1000, 10],
+                    ] as const
+                  ).map(([k, min, max, step]) => (
+                    <Slider key={`b-${k}`} label={k} min={min} max={max} step={step} value={heat[k]} onChange={(v) => setHeat({ [k]: v })} />
+                  ))}
                   <button type="button" className={button} onClick={() => void navigator.clipboard.writeText(JSON.stringify(heat, null, 2))}>
-                    copy heat params as JSON
+                    copy heat + blob params as JSON
                   </button>
+                    </>
+                  )}
                   <span className="opacity-60 border-t border-white/20 pt-2">gradient map</span>
                   <label className="flex items-center justify-between">
                     <span>preset</span>
@@ -603,54 +753,44 @@ export default function BloomLab() {
                       className="bg-black"
                       value={tone.preset}
                       onChange={(e) => {
-                        const stops = TONE_PRESETS[e.target.value];
-                        if (stops) setTone({ preset: e.target.value, stops: stops.map((x) => ({ ...x })) });
+                        const k = e.target.value;
+                        // clean and custom keep the main ramp as it is (custom: your tuned one).
+                        if (k === "clean" || k === "custom") setTone({ preset: k });
+                        else if (TONE_PRESETS[k]) setTone({ preset: k, stops: TONE_PRESETS[k].map((x) => ({ ...x })) });
                       }}
                     >
-                      {Object.keys(TONE_PRESETS).map((k) => (
-                        <option key={k} value={k}>
-                          {k}
-                        </option>
-                      ))}
-                      {tone.preset === "custom" && <option value="custom">custom</option>}
+                      <option value="hannah-figma">hannah-figma</option>
+                      <option value="clean">clean</option>
+                      <option value="purple">purple</option>
+                      <option value="earthy">earthy</option>
+                      <option value="custom">custom (your tuned ramp)</option>
                     </select>
                   </label>
-                  <div
-                    className="h-3 w-full"
-                    style={{
-                      background: `linear-gradient(to right, ${[...tone.stops]
-                        .sort((a, b) => a.pos - b.pos)
-                        .map((x) => `${x.color} ${(x.pos * 100).toFixed(1)}%`)
-                        .join(", ")})`,
-                    }}
-                  />
-                  {tone.stops.map((stop, i) => (
-                    <div key={i} className="flex items-center gap-2">
-                      <input
-                        type="number"
-                        className="w-14 bg-black"
-                        min={0}
-                        max={100}
-                        step={1}
-                        value={Math.round(stop.pos * 1000) / 10}
-                        onChange={(e) => setStops(tone.stops.map((x, j) => (j === i ? { ...x, pos: Math.min(1, Math.max(0, Number(e.target.value) / 100)) } : x)))}
-                      />
-                      <span>%</span>
-                      <input type="color" value={stop.color} onChange={(e) => setStops(tone.stops.map((x, j) => (j === i ? { ...x, color: e.target.value } : x)))} />
-                      <span className="opacity-60">{stop.color}</span>
-                      <button type="button" className="ml-auto opacity-60 hover:opacity-100" disabled={tone.stops.length <= 2} onClick={() => setStops(tone.stops.filter((_, j) => j !== i))}>
-                        ×
+                  {tone.preset === "clean" && (
+                    <>
+                      {(
+                        [
+                          ["petal", "petals"],
+                          ["stalk", "stamen stalks"],
+                          ["foliage", "stem + leaves"],
+                          ["tip", "stamen tips"],
+                        ] as const
+                      ).map(([k, label]) => (
+                        <div key={k} className="flex flex-col gap-1 border-t border-white/10 pt-2">
+                          <span className="opacity-60">clean: {label}</span>
+                          <StopsEditor
+                            stops={(tone.clean ?? TONE_CLEAN)[k]}
+                            onChange={(list) => setTone({ clean: { ...(tone.clean ?? cloneClean(TONE_CLEAN)), [k]: list } as ToneCleanRamps })}
+                          />
+                          {notLighter((tone.clean ?? TONE_CLEAN)[k]) && <span className="text-amber-300">⚠ {notLighter((tone.clean ?? TONE_CLEAN)[k])}</span>}
+                        </div>
+                      ))}
+                      <button type="button" className={button} onClick={() => setTone({ clean: cloneClean(TONE_CLEAN) })}>
+                        reset clean ramps
                       </button>
-                    </div>
-                  ))}
-                  <button
-                    type="button"
-                    className={button}
-                    disabled={tone.stops.length >= TONE_MAX_STOPS}
-                    onClick={() => setStops([...tone.stops, { pos: 0.5, color: "#808080" }])}
-                  >
-                    add stop
-                  </button>
+                    </>
+                  )}
+                  {tone.preset !== "clean" && <StopsEditor stops={tone.stops} onChange={setStops} />}
                   <span className="opacity-60 border-t border-white/20 pt-2">petal shadows (instead of black)</span>
                   <label className="flex items-center justify-between">
                     <span>petalShadow</span>
@@ -660,7 +800,13 @@ export default function BloomLab() {
                     </span>
                   </label>
                   <Slider label="petalShadowReach" min={0} max={1} step={0.01} value={tone.petalShadowReach} onChange={(v) => setTone({ petalShadowReach: v })} />
-                  <span className="opacity-60 border-t border-white/20 pt-2">dark ramp (stamens, stem, leaves)</span>
+                  <span className="opacity-60 border-t border-white/20 pt-2">stamen ramp (stalks + tips): browns and purples</span>
+                  <Slider label="stamenTint" min={0} max={1} step={0.01} value={tone.stamenTint} onChange={(v) => setTone({ stamenTint: v })} />
+                  <StopsEditor stops={tone.stamenStops} onChange={(stamenStops) => setTone({ stamenStops })} />
+                  <button type="button" className={button} onClick={() => setTone({ stamenStops: TONE_STAMEN_STOPS.map((x) => ({ ...x })) })}>
+                    reset stamen ramp
+                  </button>
+                  <span className="opacity-60 border-t border-white/20 pt-2">dark ramp (stem, leaves)</span>
                   <Slider label="darkTint" min={0} max={1} step={0.01} value={tone.darkTint} onChange={(v) => setTone({ darkTint: v })} />
                   <StopsEditor stops={tone.darkStops} onChange={(darkStops) => setTone({ darkStops })} />
                   <button type="button" className={button} onClick={() => setTone({ darkStops: TONE_DARK_STOPS.map((x) => ({ ...x })) })}>
@@ -672,7 +818,7 @@ export default function BloomLab() {
                 </div>
               </details>
             )}
-            <Slider label="cellSize" min={2} max={40} step={1} value={effect.cellSize} unit="px" onChange={(v) => set({ cellSize: v })} />
+            <Slider label="cellSize" min={2} max={40} step={1} value={effect.cellSize} unit="px" onChange={(v) => setCellSizes((c) => ({ ...c, [kind]: v }))} />
             <label className="flex items-center justify-between">
               <span>colourMode</span>
               <select className="bg-black" value={effect.colourMode} onChange={(e) => set({ colourMode: e.target.value as ColourMode })}>
@@ -788,7 +934,67 @@ export default function BloomLab() {
 }
 
 /** A gradient ramp's stops: a preview strip, each stop's position (%) and colour, add and remove. */
+/** Where a ramp stops getting lighter (Rec. 709 luminance, stop to stop by position), or null. */
+function notLighter(stops: ToneStop[]): string | null {
+  const lum = (h: string) => {
+    const n = parseInt(h.slice(1), 16);
+    return 0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255);
+  };
+  const sorted = [...stops].sort((a, b) => a.pos - b.pos);
+  for (let i = 1; i < sorted.length; i++)
+    if (lum(sorted[i].color) <= lum(sorted[i - 1].color)) return `not lighter at ${Math.round(sorted[i].pos * 100)}% (${sorted[i].color}): highlights would darken`;
+  return null;
+}
+
+/** "#rrggbb" from typed or pasted text ("fbaea6", "#FBAEA6", "#fae"), or null. */
+function parseHex(text: string) {
+  const m = text.trim().replace(/^#/, "").toLowerCase();
+  if (/^[0-9a-f]{6}$/.test(m)) return `#${m}`;
+  if (/^[0-9a-f]{3}$/.test(m)) return `#${[...m].map((c) => c + c).join("")}`;
+  return null;
+}
+
+/** A hex code field: type or paste a colour (with or without "#"); applied once it's a whole code. */
+function HexInput({ value, onChange }: { value: string; onChange: (hex: string) => void }) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const cancelled = useRef(false);
+  const bad = draft !== null && parseHex(draft) === null;
+  return (
+    <input
+      type="text"
+      spellCheck={false}
+      className={`w-[4.75rem] bg-black px-1 font-mono ${bad ? "text-red-400" : "opacity-80"} focus:opacity-100`}
+      value={draft ?? value}
+      onFocus={(e) => e.target.select()}
+      onChange={(e) => {
+        setDraft(e.target.value);
+        const hex = parseHex(e.target.value);
+        if (hex && e.target.value.replace(/^#/, "").trim().length === 6) onChange(hex);
+      }}
+      onBlur={() => {
+        const hex = draft === null || cancelled.current ? null : parseHex(draft);
+        cancelled.current = false;
+        if (hex) onChange(hex);
+        setDraft(null);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+        if (e.key === "Escape") {
+          cancelled.current = true;
+          (e.target as HTMLInputElement).blur();
+        }
+      }}
+    />
+  );
+}
+
 function StopsEditor({ stops, onChange }: { stops: ToneStop[]; onChange: (stops: ToneStop[]) => void }) {
+  // Rows in gradient order (by position). ↑/↓ swap a colour with its neighbour's, the positions
+  // staying put, so the gradient's order of colours changes and its spacing doesn't.
+  const order = stops.map((_, i) => i).sort((a, b) => stops[a].pos - stops[b].pos);
+  const swap = (a: number, b: number) =>
+    onChange(stops.map((x, j) => (j === a ? { ...x, color: stops[b].color } : j === b ? { ...x, color: stops[a].color } : x)));
+  const arrow = "w-4 opacity-60 hover:opacity-100 disabled:opacity-20";
   return (
     <>
       <div
@@ -800,8 +1006,18 @@ function StopsEditor({ stops, onChange }: { stops: ToneStop[]; onChange: (stops:
             .join(", ")})`,
         }}
       />
-      {stops.map((stop, i) => (
+      {order.map((i, n) => {
+        const stop = stops[i];
+        return (
         <div key={i} className="flex items-center gap-2">
+          <span className="flex flex-col leading-none">
+            <button type="button" className={arrow} title="move this colour up the gradient (earlier)" disabled={n === 0} onClick={() => swap(i, order[n - 1])}>
+              ↑
+            </button>
+            <button type="button" className={arrow} title="move this colour down the gradient (later)" disabled={n === order.length - 1} onClick={() => swap(i, order[n + 1])}>
+              ↓
+            </button>
+          </span>
           <input
             type="number"
             className="w-14 bg-black"
@@ -813,12 +1029,13 @@ function StopsEditor({ stops, onChange }: { stops: ToneStop[]; onChange: (stops:
           />
           <span>%</span>
           <input type="color" value={stop.color} onChange={(e) => onChange(stops.map((x, j) => (j === i ? { ...x, color: e.target.value } : x)))} />
-          <span className="opacity-60">{stop.color}</span>
+          <HexInput value={stop.color} onChange={(hex) => onChange(stops.map((x, j) => (j === i ? { ...x, color: hex } : x)))} />
           <button type="button" className="ml-auto opacity-60 hover:opacity-100" disabled={stops.length <= 2} onClick={() => onChange(stops.filter((_, j) => j !== i))}>
             ×
           </button>
         </div>
-      ))}
+        );
+      })}
       <button
         type="button"
         className="border border-white/40 px-2 py-1 text-left hover:bg-white/10"

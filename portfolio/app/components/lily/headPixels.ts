@@ -31,10 +31,16 @@ export type EffectTarget = "head" | "all";
 
 export type ColourMode = "mono" | "parts";
 /** Which effect draws the flower. Every one uses the same capture, cell grid, light and tones. */
-export type EffectKind = "pixels" | "dither" | "dots" | "blobs" | "blob-pixel" | "tone";
-export const EFFECT_KINDS: EffectKind[] = ["pixels", "dither", "dots", "blobs", "blob-pixel", "tone"];
+export type EffectKind = "pixels" | "dither" | "dots" | "blobs" | "blob-pixel" | "tone" | "pixels-tone" | "dither-tone" | "dots-tone" | "blobs-tone";
+export const EFFECT_KINDS: EffectKind[] = ["pixels", "dither", "dots", "blobs", "blob-pixel", "tone", "pixels-tone", "dither-tone", "dots-tone", "blobs-tone"];
+/** The combined kinds: the effect drawn over the TONE flower, in its gradient-mapped colours. */
+/** Cell sizes (px) an effect starts at, when not the shared default (HEAD_PIXELS_DEFAULTS.cellSize). */
+export const EFFECT_CELL_SIZE: Partial<Record<EffectKind, number>> = { "dots-tone": 9, "dither-tone": 6 };
+export const isToneOver = (k: EffectKind) => k.endsWith("-tone");
+/** The effect a kind draws (a combined kind: the effect it's combined with). */
+export const baseKind = (k: EffectKind): EffectKind => (isToneOver(k) ? (k.slice(0, -5) as EffectKind) : k);
 /** The BLOBS family: BLOB-PIXEL is BLOBS with its own settings (seams between larger rectangles). */
-const isBlobKind = (k: EffectKind) => k === "blobs" || k === "blob-pixel";
+const isBlobKind = (k: EffectKind) => k === "blobs" || k === "blob-pixel" || k === "blobs-tone";
 
 /**
  * DITHER's tiles: 4×4 dot patterns, bit (y * 4 + x) set where the dot is on. One per ladder step,
@@ -138,6 +144,15 @@ export type DitherParams = {
   /** `parts`: what's behind the pattern, the part's shadow colour or black: for the flower (petals, stamens) and for the stem and leaves. (Mono is always white on black.) */
   ditherGround: "shadow" | "black";
   greenGround: "shadow" | "black";
+  /**
+   * DITHER + TONE: "palette" (after the Figma dither, Portfolio 1356-847) takes each cell's mapped
+   * colour and orders-dithers every channel to `paletteLevels` even steps (3: 0, ½, 1, a 27-colour
+   * palette of black, grey, salmon, olive, pale yellow, white…) in a 4×4 Bayer of `palettePx` CSS px
+   * dots; "tiles" is DITHER's own tiles over the tone.
+   */
+  toneStyle: "palette" | "tiles";
+  paletteLevels: number;
+  palettePx: number;
 };
 /**
  * DOTS: one glyph per cell from the name's ladder (lib/shared/dotGlyphs.ts), picked by the cell's
@@ -161,6 +176,8 @@ export type DotsParams = {
   partGlyphLevels: number;
   /** Stem and leaves: added to their tone, and never an empty cell, so they stay visible below the petals. */
   partToneLift: number;
+  /** DOTS + TONE only: how far the stem's and leaves' glyphs lean to the dark ramp's green (its colour at 0.2), keeping their lightness (0 the ramp as is … 1 all green). */
+  greenColour: number;
   /** Stamens as solid steps (as DITHER and PIXELS draw them) rather than glyphs. */
   solidStamens: boolean;
   /** Pops: each cell on its own timer, `popRate` pops a second (per cell); a pop steps up `popOvershoot` levels, down to empty, holds empty `popHold` ms, then steps back up, one glyph per tick at `tickHz`. Off with prefers-reduced-motion. */
@@ -228,19 +245,34 @@ export type BlobsParams = {
 };
 /** A gradient-map stop: position 0–1 along the tone, colour "#rrggbb" (sRGB). */
 export type ToneStop = { pos: number; color: string };
-/** TONE's gradient maps. `hannah-figma`: the Figma Portfolio file, node 1343-679. */
+/** The petals' ramp, tuned in the lab from the Figma Portfolio file (node 1343-679). */
+const HANNAH_FIGMA: ToneStop[] = [
+  { pos: 0, color: "#000000" },
+  { pos: 0.15, color: "#000000" },
+  { pos: 0.57, color: "#fbaea6" },
+  { pos: 0.66, color: "#fcc1a2" },
+  { pos: 0.72, color: "#fd7977" },
+  { pos: 0.83, color: "#8c6a73" },
+  { pos: 0.86, color: "#c18e97" },
+  { pos: 0.89, color: "#6a767c" },
+  { pos: 0.98, color: "#c3a86f" },
+];
+/** TONE's gradient maps. */
 export const TONE_PRESETS: Record<string, ToneStop[]> = {
-  "hannah-figma": [
-    { pos: 0, color: "#000000" },
+  "hannah-figma": HANNAH_FIGMA,
+  // Tuned in the lab: rust, plum and slate. The three 50% stops are kept in the order they were
+  // tuned in (the ramp reaches the grey from below and leaves from the brown above).
+  purple: [
     { pos: 0.15, color: "#000000" },
-    { pos: 0.57, color: "#fbaea6" },
-    { pos: 0.66, color: "#fcc1a2" },
-    { pos: 0.72, color: "#fd7977" },
-    { pos: 0.83, color: "#8c6a73" },
-    { pos: 0.86, color: "#839275" },
-    { pos: 0.89, color: "#d5b46d" },
-    { pos: 0.98, color: "#c18e97" },
-    { pos: 1, color: "#c18e97" },
+    { pos: 0.5, color: "#808080" },
+    { pos: 0.5, color: "#fcc1a2" },
+    { pos: 0.5, color: "#5d3422" },
+    { pos: 0.65, color: "#923916" },
+    { pos: 0.72, color: "#966171" },
+    { pos: 0.83, color: "#672d41" },
+    { pos: 0.86, color: "#c18e97" },
+    { pos: 0.89, color: "#3a4f5a" },
+    { pos: 1, color: "#be9e5b" },
   ],
   earthy: [
     { pos: 0, color: "#1b1d12" },
@@ -252,11 +284,52 @@ export const TONE_PRESETS: Record<string, ToneStop[]> = {
   ],
 };
 export const TONE_MAX_STOPS = 12;
-/** The dark parts' ramp (stamens, stem, leaves), tuned in the lab: near-black, then the main ramp's pink, mauve and gold, into a dark green-grey. */
+/** The stamens' ramp (stalks and tips), tuned in the lab: near-black, a deep brown, into amber. */
+export const TONE_STAMEN_STOPS: ToneStop[] = [
+  { pos: 0, color: "#0b070c" },
+  { pos: 0.15, color: "#5b2a10" },
+  { pos: 0.45, color: "#f5ae14" },
+];
+/** The `clean` preset: a ramp per part, each lighter stop to stop. Stalks start as the petals'. */
+export type ToneCleanRamps = { petal: ToneStop[]; stalk: ToneStop[]; foliage: ToneStop[]; tip: ToneStop[] };
+const CLEAN_PETAL: ToneStop[] = [
+  { pos: 0, color: "#000000" },
+  { pos: 0.2, color: "#2a1a1f" },
+  { pos: 0.45, color: "#6e4a55" },
+  { pos: 0.6, color: "#fd7977" },
+  { pos: 0.75, color: "#fbaea6" },
+  { pos: 0.88, color: "#fcc1a2" },
+  { pos: 1, color: "#fbe9d8" },
+];
+export const TONE_CLEAN: ToneCleanRamps = {
+  petal: CLEAN_PETAL,
+  stalk: CLEAN_PETAL,
+  foliage: [
+    { pos: 0, color: "#000000" },
+    { pos: 0.2, color: "#2b2e22" },
+    { pos: 0.45, color: "#5e6b4f" },
+    { pos: 0.6, color: "#839275" },
+    { pos: 0.75, color: "#b9be8e" },
+    { pos: 1, color: "#dcd8b0" },
+  ],
+  tip: [
+    { pos: 0, color: "#000000" },
+    { pos: 0.4, color: "#6b5530" },
+    { pos: 0.7, color: "#d5b46d" },
+    { pos: 1, color: "#f1dfb0" },
+  ],
+};
+export const cloneClean = (c: ToneCleanRamps): ToneCleanRamps => ({
+  petal: c.petal.map((x) => ({ ...x })),
+  stalk: c.stalk.map((x) => ({ ...x })),
+  foliage: c.foliage.map((x) => ({ ...x })),
+  tip: c.tip.map((x) => ({ ...x })),
+});
+/** The stem's and leaves' ramp, tuned in the lab: near-black, dark and mid greens, a gold accent, a dark green-grey, into sage. */
 export const TONE_DARK_STOPS: ToneStop[] = [
   { pos: 0, color: "#05060c" },
-  { pos: 0.1, color: "#fbb1a5" },
-  { pos: 0.2, color: "#815f68" },
+  { pos: 0.1, color: "#404a40" },
+  { pos: 0.2, color: "#587449" },
   { pos: 0.3, color: "#d6b46d" },
   { pos: 0.45, color: "#2f3732" },
   { pos: 1, color: "#7a9474" },
@@ -338,6 +411,13 @@ export type ToneParams = {
   /** The dark parts (stamens, stem, leaves): their own ramp of deep blues, purples and greens, blended over the main map by darkTint (0 = the main ramp only). */
   darkStops: ToneStop[];
   darkTint: number;
+  /** The stamens (stalks and tips): their own ramp of browns and purples over the main map, by stamenTint (in place of the dark ramp, which stays the stem's and leaves'). */
+  stamenStops: ToneStop[];
+  stamenTint: number;
+  /** The `clean` preset's ramps (used when preset is "clean"): petals, stamen stalks, stem + leaves, stamen tips. */
+  clean: ToneCleanRamps;
+  /** The combined effects (dither/dots over TONE): their ground, as a share of the tone up the ramp (0 black … 1 the tone itself). */
+  overGround: number;
 };
 /**
  * TONE's heat + swell layer, on hover: a heat field the cursor paints (faded and spread over
@@ -365,8 +445,46 @@ export type HeatParams = {
   heatSwell: number;
   heatSwellLight: number;
   swellShape: "blob" | "round";
+  /**
+   * Under the cursor the flower turns into BLOBS (its cube faces as rounded rectangles, melting
+   * together toward the cursor, with BLOBS' own face settings), coloured by the tone; within
+   * shapeMeltRadius. shapeMeltBlur: BLOBS' faceMeltBlur (how far they fuse, ≤16 px).
+   */
+  shapeSwell: boolean;
+  shapeMeltBlur: number;
+  /** Shape melt: strength (× the melt amount), reach around the cursor (CSS px), swell, wobble, sag (cells), as BLOBS' dilateMax / wobble / dripAmp. */
+  shapeMelt: number;
+  shapeMeltRadius: number;
+  shapeDilate: number;
+  shapeWobble: number;
+  shapeSag: number;
+  /** How dark BLOBS' gaps between faces read on the flower under the cursor (0: not at all). */
+  shapeSeam: number;
   /** Debug: the heat field in grey. */
   heatView: boolean;
+  /**
+   * Ambient heat swirling through the flower all the time (it only warms: the swell, shape melt and
+   * blobs stay the cursor's). Off: as before. swirlAmount: its heat; swirlScale: band size (higher,
+   * smaller); swirlSpeed: turns (rad/s); swirlTwist: how much faster the middle turns.
+   */
+  heatSwirl: boolean;
+  swirlAmount: number;
+  swirlScale: number;
+  swirlSpeed: number;
+  swirlTwist: number;
+  /**
+   * Blobs over the swell: the hot cells (above blobThreshold) as one merged shape, on a grid of
+   * blobCell px with blobCorner rounding; each cell the flower's own tone pushed blobHotShift
+   * hotter; an inflated edge (blobEdge). Cells grow in and shrink out in blobGrowSteps steps over
+   * blobGrowTime ms.
+   */
+  blobsOn: boolean;
+  blobCell: number;
+  blobCorner: number;
+  blobHotShift: number;
+  blobEdge: number;
+  blobGrowSteps: number;
+  blobGrowTime: number;
 };
 export type RampId = "petal" | "green" | "stalk" | "tip";
 /** A part's colours at the darkest and lightest step, "#rrggbb" (sRGB). */
@@ -563,6 +681,9 @@ export const HEAD_PIXELS_DEFAULTS: HeadPixelsParams = {
     partPatterns: false,
     ditherGround: "shadow",
     greenGround: "black",
+    toneStyle: "palette",
+    paletteLevels: 3,
+    palettePx: 1,
   },
   dots: {
     tone: {
@@ -574,6 +695,7 @@ export const HEAD_PIXELS_DEFAULTS: HeadPixelsParams = {
     partGlyphScale: 0.7,
     partGlyphLevels: 4,
     partToneLift: 0.3,
+    greenColour: 0.7,
     solidStamens: true,
     popsOn: true,
     popRate: 0.05,
@@ -683,23 +805,16 @@ export const HEAD_PIXELS_DEFAULTS: HeadPixelsParams = {
     toneBlur: 2,
     grainAmount: 0.03,
     grainSize: 1,
-    // The hannah-figma ramp as tuned in the lab (green stop at 87%, no 100% stop).
-    preset: "custom",
-    stops: [
-      { pos: 0, color: "#000000" },
-      { pos: 0.15, color: "#000000" },
-      { pos: 0.57, color: "#fbaea6" },
-      { pos: 0.66, color: "#fcc1a2" },
-      { pos: 0.72, color: "#fd7977" },
-      { pos: 0.83, color: "#8c6a73" },
-      { pos: 0.87, color: "#839275" },
-      { pos: 0.89, color: "#d5b46d" },
-      { pos: 0.98, color: "#c18e97" },
-    ],
+    preset: "hannah-figma",
+    stops: HANNAH_FIGMA.map((s) => ({ ...s })),
     darkStops: TONE_DARK_STOPS.map((s) => ({ ...s })),
     darkTint: 0.68,
+    stamenStops: TONE_STAMEN_STOPS.map((s) => ({ ...s })),
+    stamenTint: 0.95,
     petalShadow: "#3a2440",
     petalShadowReach: 0.35,
+    clean: cloneClean(TONE_CLEAN),
+    overGround: 0.45,
   },
   heat: {
     heatOn: false,
@@ -717,7 +832,27 @@ export const HEAD_PIXELS_DEFAULTS: HeadPixelsParams = {
     heatSwell: 8,
     heatSwellLight: 0.25,
     swellShape: "blob",
+    shapeSwell: true,
+    shapeMeltBlur: 10,
+    shapeMelt: 1.5,
+    shapeMeltRadius: 110,
+    shapeDilate: 0.85,
+    shapeWobble: 0.35,
+    shapeSag: 1.2,
+    shapeSeam: 0.3,
     heatView: false,
+    heatSwirl: true,
+    swirlAmount: 0.8,
+    swirlScale: 2.5,
+    swirlSpeed: 0.25,
+    swirlTwist: 3,
+    blobsOn: false,
+    blobCell: 12,
+    blobCorner: 0.14,
+    blobHotShift: 0.12,
+    blobEdge: 0.3,
+    blobGrowSteps: 3,
+    blobGrowTime: 150,
   },
   target: "all",
   view: "final",
@@ -774,6 +909,7 @@ const BLOB_FIELD_GLSL = /* glsl */ `
 uniform sampler2D uBlobCells; // per cell: r = on; texel (x, y) is cell uBlobOrigin + (x, y)
 uniform vec2 uBlobOrigin;
 uniform vec2 uBlobSize;
+uniform int uBlobScaled;      // TONE's blobs: texel b is a cell's size (0–1, stepped); r is on only at full size
 uniform vec3 uHot;            // hotspot centre (CSS px) and amount
 uniform float uHotRadius;     // CSS px
 uniform float uCorner;
@@ -847,8 +983,32 @@ float blobField(vec2 g, float k) {
       d = sminP(d, min(across, down), k);
     }
   }
+  // TONE's blobs: cells growing in or shrinking out, each a rounded square at its size, alone.
+  if (uBlobScaled == 1) {
+    for (int j = -3; j <= 3; j++) {
+      for (int i = -3; i <= 3; i++) {
+        vec2 c = base + vec2(float(i), float(j));
+        vec2 t = c - uBlobOrigin;
+        if (any(lessThan(t, vec2(0.0))) || any(greaterThanEqual(t, uBlobSize))) continue;
+        float sc = texelFetch(uBlobCells, ivec2(t), 0).b;
+        if (sc <= 0.0 || sc >= 0.999) continue;
+        d = sminP(d, sdRoundBox4(g - (c + 0.5), vec2(0.5 * sc), vec4(min(uCorner, 0.5 * sc))), k);
+      }
+    }
+  }
   // Cap at the neighbourhood's reach, so the field has no jumps where it changes.
   return min(d, 3.0);
+}
+/** The melt's sag at px for amount h (CSS px): the shape sampled this far higher up hangs below lower edges. */
+float blobSagPx(vec2 px, float h, float amp) {
+  return amp * uCellPx * h * (0.6 + 0.4 * noise3(vec3(px.x / uFlowerW * uDripFreq, uTime * uDripSpeed, uSeed)));
+}
+/** A blurred mask v cut for melt amount h: the cut drops (and wobbles) as h rises, so the shape swells and fuses; antialiased. */
+float blobMeltCut(vec2 px, float h, float v, float dilate, float wobble) {
+  float t = 0.5 - h * (0.5 * dilate + 0.3 * wobble * noise3(vec3(px / uFlowerW * uWobbleFreq, uTime * 0.35 + uSeed)));
+  t = clamp(t, 0.04, 0.9);
+  float w = max(fwidth(v), 1e-3);
+  return smoothstep(t - w, t + w, v);
 }
 /**
  * The BLOBS melt over the cell union at px (cell coords g), for melt amount h: the smooth-min
@@ -895,6 +1055,9 @@ uniform vec3 uPetalBase;        // sRGB: the petal colour at full bloom (the rig
 uniform vec3 uGreenBase;        // sRGB: the stem colour
 #if defined(EFFECT_DITHER) || defined(EFFECT_DOTS)
 uniform float uDitherPx;
+uniform int uPaletteOn;       // DITHER + TONE: the palette dither
+uniform float uPaletteLevels; // steps per channel
+uniform float uPalettePx;     // its dots, CSS px
 uniform float uThresholdDrift;
 uniform vec3 uDitherCurve;    // black point, white point, contrast
 uniform int uTiles[6];        // the active set's tiles, dark to light (4×4 bits)
@@ -938,6 +1101,7 @@ uniform float uPopHoldTicks;
 uniform float uTickHz;
 uniform vec3 uDotsCurve;      // black point, white point, contrast
 uniform float uDotsJitter;
+uniform float uDotsGreen;     // DOTS + TONE: stem and leaves lean to the green
 /**
  * A cell's glyph level now: its base level, or partway through a pop. Each cell has its own timer
  * (one pop per 1/uPopRate s, at a hashed time in each period), so cells never pop together. A pop,
@@ -965,7 +1129,7 @@ int popLevel(vec2 cell, int base, int maxLevel) {
   return min(base, i + 1);
 }
 #endif
-#ifdef EFFECT_TONE
+#if defined(EFFECT_TONE) || defined(TONE_OVER)
 uniform sampler2D uToneTex;   // the tone image over the capture (r = tone)
 uniform vec3 uToneLevels;     // min, max, gamma
 uniform int uToneGrey;        // 1: show the tone image itself
@@ -983,9 +1147,28 @@ uniform sampler2D uHeatTex; // over uCapRect, y up
 uniform sampler2D uSwellTex;
 uniform vec3 uHeatLook;     // brighten, swell (CSS px), swell light
 uniform vec3 uKeyDir;       // TONE's key light, view space
+uniform int uBlobsOn;       // the blobs over the swell
+uniform vec2 uBlobLook;     // hot shift, edge shade
+uniform int uShapeSwell;    // the flower's own shapes melt under the swell
+uniform vec4 uShapeMelt;    // strength, radius (CSS px), dilate, wobble
+uniform float uShapeSag;    // sag (cells)
+uniform float uShapeSeam;   // how dark BLOBS' face gaps read on the flower
 uniform int uDarkStopCount;
 uniform float uDarkStopPos[${TONE_MAX_STOPS}];
 uniform vec3 uDarkStopCol[${TONE_MAX_STOPS}];
+uniform int uStamenStopCount;
+uniform float uStamenStopPos[${TONE_MAX_STOPS}];
+uniform vec3 uStamenStopCol[${TONE_MAX_STOPS}];
+uniform float uStamenTint;
+/** The stamens' ramp, as gradientMap. */
+vec3 stamenMap(float t) {
+  if (t <= uStamenStopPos[0]) return uStamenStopCol[0];
+  for (int i = 1; i < ${TONE_MAX_STOPS}; i++) {
+    if (i >= uStamenStopCount) break;
+    if (t <= uStamenStopPos[i]) return mix(uStamenStopCol[i - 1], uStamenStopCol[i], clamp((t - uStamenStopPos[i - 1]) / max(uStamenStopPos[i] - uStamenStopPos[i - 1], 1e-5), 0.0, 1.0));
+  }
+  return uStamenStopCol[uStamenStopCount - 1];
+}
 /** The dark parts' ramp, as gradientMap. */
 vec3 darkMap(float t) {
   if (t <= uDarkStopPos[0]) return uDarkStopCol[0];
@@ -994,6 +1177,21 @@ vec3 darkMap(float t) {
     if (t <= uDarkStopPos[i]) return mix(uDarkStopCol[i - 1], uDarkStopCol[i], clamp((t - uDarkStopPos[i - 1]) / max(uDarkStopPos[i] - uDarkStopPos[i - 1], 1e-5), 0.0, 1.0));
   }
   return uDarkStopCol[uDarkStopCount - 1];
+}
+uniform int uCleanOn;                       // the clean preset: a ramp per part
+uniform ivec4 uCleanCount;                  // stops in each: petal, stalk, foliage, tip
+uniform float uCleanPos[${TONE_MAX_STOPS * 4}];
+uniform vec3 uCleanCol[${TONE_MAX_STOPS * 4}];
+/** One of the clean ramps (k: 0 petal, 1 stalk, 2 stem + leaves, 3 tip), interpolated in sRGB. */
+vec3 cleanMap(float t, int k) {
+  int o = k * ${TONE_MAX_STOPS};
+  int n = uCleanCount[k];
+  if (t <= uCleanPos[o]) return uCleanCol[o];
+  for (int i = 1; i < ${TONE_MAX_STOPS}; i++) {
+    if (i >= n) break;
+    if (t <= uCleanPos[o + i]) return mix(uCleanCol[o + i - 1], uCleanCol[o + i], clamp((t - uCleanPos[o + i - 1]) / max(uCleanPos[o + i] - uCleanPos[o + i - 1], 1e-5), 0.0, 1.0));
+  }
+  return uCleanCol[o + n - 1];
 }
 /** The gradient map: between the stops either side, interpolated in sRGB (as Figma does). */
 vec3 gradientMap(float t) {
@@ -1004,8 +1202,44 @@ vec3 gradientMap(float t) {
   }
   return uStopCol[uStopCount - 1];
 }
+/**
+ * A tone's colour for its part (the capture's part id, per pixel, so boundaries stay crisp): the
+ * clean preset's ramp for the part, or the main map with the dark parts' ramp and the petals'
+ * shadow colour over it.
+ */
+vec3 toneColour(float t, float part) {
+  if (uToneGrey == 1) return vec3(t);
+  if (uCleanOn == 1) {
+    int p = int(floor(part + 0.5));
+    return cleanMap(t, p <= 0 ? 0 : p == 1 ? 1 : p == 2 ? 3 : 2);
+  }
+  vec3 col = gradientMap(t);
+  // Stamens (stalks 1, tips 2): their browns and purples; stem and leaves: the dark ramp.
+  if (part > 0.5 && part < 2.5) col = mix(col, stamenMap(t), uStamenTint);
+  else if (part > 0.5) col = mix(col, darkMap(t), uDarkTint);
+  else if (part > -0.5) col = mix(uPetalShadow.rgb, col, smoothstep(0.0, max(uPetalShadow.a, 1e-3), dot(col, vec3(0.2126, 0.7152, 0.0722))));
+  return col;
+}
 #endif
-#ifdef EFFECT_BLOBS
+#ifdef TONE_OVER
+const bool TONE_OVER_ON = true;
+uniform float uOverGround;  // the effect's ground: this far up the ramp from the tone (0 black … 1 the tone)
+/** TONE's value at a capture position (grain at grain cell gp), as its final pass: luminance, levels. */
+float toneAt(vec2 c, vec2 gp) {
+  float t = texture(uToneTex, cap(c)).r;
+  t += (hash12(gp + uGrainTime * vec2(17.31, 5.17)) - 0.5) * 2.0 * uGrainAmount;
+  t = clamp(dot(vec3(t), vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+  return pow(clamp((t - uToneLevels.x) / max(uToneLevels.y - uToneLevels.x, 1e-3), 0.0, 1.0), uToneLevels.z);
+}
+/** The part id TONE recorded there (crisp: the nearest texel). */
+float tonePart(vec2 c) {
+  ivec2 ts = textureSize(uToneTex, 0);
+  return texelFetch(uToneTex, clamp(ivec2(cap(c) * vec2(ts)), ivec2(0), ts - 1), 0).a;
+}
+#else
+const bool TONE_OVER_ON = false;
+#endif
+#if defined(EFFECT_BLOBS) || defined(EFFECT_TONE)
 ${BLOB_FIELD_GLSL}
 #endif
 uniform vec2 uStatsOrigin; // STATS: the first cell, and every uStatsStride-th one after it
@@ -1053,6 +1287,28 @@ float rolloff(float v) {
   return knee + (1.0 - knee) * pow(t, 1.0 + 3.0 * uRolloff);
 }
 
+#if defined(TONE_OVER) && defined(EFFECT_BLOBS)
+/** BLOBS over TONE: the goo the flower's own mapped colour there; past the flower (swelling, drips), the nearest flower's, looking up first (where a drip hangs from). */
+vec3 blobToneColour(vec2 px) {
+  vec2 c = toCapture(px);
+  if (isBg(c)) {
+    for (int r = 1; r <= 12; r++) {
+      float dr = float(r) * 0.5 * uCellPx;
+      vec2 cs = toCapture(px - vec2(0.0, dr));
+      if (!isBg(cs)) { c = cs; break; }
+      for (int k = 0; k < 8; k++) {
+        float an = float(k) * 0.7853982;
+        cs = toCapture(px + vec2(cos(an), sin(an)) * dr);
+        if (!isBg(cs)) { c = cs; break; }
+      }
+      if (!isBg(c)) break;
+    }
+    if (isBg(c)) return toneColour(0.5, 0.0);
+  }
+  return toneColour(toneAt(c, floor(px / max(uGrainSize, 0.5))), tonePart(c));
+}
+#endif
+
 void main() {
 #ifdef STATS
   // One texel per (sampled) cell: its shade, alpha 1 where the cell has flower under it.
@@ -1079,16 +1335,45 @@ void main() {
     vec2 pxS = px;
     float heat = 0.0;
     float swellLight = 0.0;
+    vec2 G = vec2(0.0);
+    float Hs = 0.0;
+    float melt = -1.0;  // the melted shapes' coverage where the swell is (-1: none, the plain silhouette)
+    float seam = 0.0;   // on the flower, where BLOBS' faces leave a gap: shaded, never a hole
     if (uHeatOn == 1) {
       vec2 hu = cap((px - uCapRect.xy) / uCapRect.zw);
-      heat = texture(uHeatTex, hu).r;
+      // Warmth: the cursor's heat (r) or the ambient swirl (g); the swell and blobs: the cursor's only.
+      vec2 hh = texture(uHeatTex, hu).rg;
+      heat = max(hh.r, hh.g);
       vec2 e = 1.0 / vec2(textureSize(uSwellTex, 0));
       float H = texture(uSwellTex, hu).r;
       // The slope, per CSS px, screen-down y.
-      vec2 G = vec2(
+      G = vec2(
         (texture(uSwellTex, hu + vec2(e.x, 0.0)).r - texture(uSwellTex, hu - vec2(e.x, 0.0)).r) / (2.0 * e.x * uCapRect.z),
         -(texture(uSwellTex, hu + vec2(0.0, e.y)).r - texture(uSwellTex, hu - vec2(0.0, e.y)).r) / (2.0 * e.y * uCapRect.w));
       pxS = px + G / max(length(G), 0.02) * uHeatLook.y * H;
+      Hs = H;
+      // Under the cursor the flower turns into BLOBS: its cube faces (BLOBS' face mask, lightly
+      // blurred and cut: rounded rectangles with gaps), melting together toward the cursor (the
+      // heavier blur and a lower cut: they swell, fuse and close the gaps, wobble, and sag), as
+      // BLOBS' hotspot does. zone: where it's BLOBS, blending back to the plain silhouette at its
+      // rim; hm: the melt amount (BLOBS' h). Both 0 once the cursor has gone.
+      if (uShapeSwell == 1) {
+        float dc = distance(px, uHot.xy);
+        float zone = uHot.z * smoothstep(uShapeMelt.y * 1.2, uShapeMelt.y * 0.8, dc);
+        if (zone > 0.002) {
+          float hm = clamp(uShapeMelt.x * uHot.z * smoothstep(uShapeMelt.y, 0.0, dc), 0.0, 1.0);
+          vec2 fuv = (px - uFaceRect.xy) / uFaceRect.zw;
+          float v = mix(texture(uFaceSmall, fuv).r, texture(uFaceLarge, fuv).r, hm);
+          float sagPx = blobSagPx(px, hm, uShapeSag);
+          if (sagPx > 0.5) {
+            vec2 fu2 = (px - vec2(0.0, sagPx) - uFaceRect.xy) / uFaceRect.zw;
+            v = max(v, mix(texture(uFaceSmall, fu2).r, texture(uFaceLarge, fu2).r, hm));
+          }
+          float fa = blobMeltCut(px, hm, v, uShapeMelt.z, uShapeMelt.w);
+          melt = mix(isBg(toCapture(px)) ? 0.0 : 1.0, fa, zone);
+          seam = zone * (1.0 - fa);
+        }
+      }
       // The bulge's light: its sides tilt outward (downhill), toward or away from the key light.
       swellLight = uHeatLook.z * clamp(dot(-G * 12.0, normalize(vec2(uKeyDir.x, -uKeyDir.y) + 1e-5)), -1.0, 1.0);
       if (uHeatDebug == 1) {
@@ -1097,8 +1382,82 @@ void main() {
         return;
       }
     }
+    // Blobs: BLOBS' melt field over the stepped heat cells (melt hotspot at the cursor), each cell
+    // the flower's own tone at its centre, pushed hotter, through the same map; an inflated edge.
+    vec4 blob = vec4(0.0);
+    if (uHeatOn == 1 && uBlobsOn == 1) {
+      vec2 g = (px - uAnchor) / uCellPx;
+      vec2 gc = floor(g);
+      bool near = false;
+      for (int j = -2; j <= 2; j++)
+        for (int i = -2; i <= 2; i++) {
+          vec2 tt = gc + vec2(float(i), float(j)) - uBlobOrigin;
+          if (all(greaterThanEqual(tt, vec2(0.0))) && all(lessThan(tt, uBlobSize)) && texelFetch(uBlobCells, ivec2(tt), 0).b > 0.0) near = true;
+        }
+      // Within the silhouette plus one cell.
+      if (near && isBg(toCapture(px))) {
+        bool close = false;
+        for (int k = 0; k < 8; k++) {
+          float an = float(k) * 0.7853982;
+          if (!isBg(toCapture(px + vec2(cos(an), sin(an)) * uCellPx))) close = true;
+        }
+        near = close;
+      }
+      if (near) {
+        float h = uHot.z * smoothstep(uHotRadius, 0.0, distance(px, uHot.xy));
+        float d = blobMeltField(px, g, h);
+        float aa = 0.75 / uCellPx;
+        float a = 1.0 - smoothstep(-aa, aa, d);
+        if (a > 0.0) {
+          // The cell's centre (or, past the flower, the one above: what sagged), on the flower.
+          vec2 cc = toCapture(uAnchor + (gc + 0.5) * uCellPx);
+          if (isBg(cc)) cc = toCapture(uAnchor + (gc + vec2(0.5, -0.5)) * uCellPx);
+          if (isBg(cc)) cc = toCapture(px);
+          ivec2 ts = textureSize(uToneTex, 0);
+          vec4 tc = texelFetch(uToneTex, clamp(ivec2(cap(cc) * vec2(ts)), ivec2(0), ts - 1), 0);
+          float tb = pow(clamp((tc.r - uToneLevels.x) / max(uToneLevels.y - uToneLevels.x, 1e-3), 0.0, 1.0), uToneLevels.z);
+          tb = clamp(tb + uBlobLook.x, 0.0, 1.0);
+          vec3 bc = vec3(tb);
+          if (uToneGrey == 0) {
+            bc = toneColour(tb, max(tc.a, 0.0));
+          }
+          // Inflated: darker toward the edge, most on the side away from the light (the swell's
+          // slope gives the outward direction).
+          vec2 n = length(G) > 1e-4 ? -normalize(G) : vec2(0.0);
+          float band = smoothstep(-0.6, 0.0, d);
+          bc *= 1.0 - uBlobLook.y * band * (0.6 + 0.4 * dot(n, vec2(0.6, 0.8)));
+          blob = vec4(bc, a);
+        }
+      }
+    }
+    // The outline is the flower's own (at px, never the bulge's shifted sampling, so nothing is
+    // carried outside it); the colour is the bulge's where that's on the flower.
+    vec2 c0 = toCapture(px);
     vec2 c = toCapture(pxS);
-    if (isBg(c)) discard;
+    if (isBg(c)) c = c0;
+    float cover = isBg(c0) ? 0.0 : 1.0;
+    // On the flower it stays covered (the faces' gaps are shaded below, not cut out); the melt only
+    // adds: past the edge and into the petal holes.
+    if (melt >= 0.0 && isBg(c0)) {
+      cover = melt;
+      // Past the flower the melt may reach at most a cell (as the blobs): coloured by the nearest
+      // flower there, else nothing.
+      if (cover > 0.0 && isBg(c0)) {
+        bool found = false;
+        for (int r = 1; r <= 3 && !found; r++)
+          for (int k = 0; k < 8 && !found; k++) {
+            float an = float(k) * 0.7853982;
+            vec2 cs = toCapture(px + vec2(cos(an), sin(an)) * uCellPx * float(r) / 3.0);
+            if (!isBg(cs)) { c = cs; found = true; }
+          }
+        if (!found) cover = 0.0;
+      }
+    }
+    if (cover <= 0.0) {
+      if (blob.a <= 0.0) discard;
+      fragColor = blob;
+      return;
+    }
     float t = texture(uToneTex, cap(c)).r;
     vec2 gp = floor(px / max(uGrainSize, 0.5));
     t += (hash12(gp + uGrainTime * vec2(17.31, 5.17)) - 0.5) * 2.0 * uGrainAmount;
@@ -1109,15 +1468,17 @@ void main() {
     if (uHeatOn == 1) t = clamp(t + heat * uHeatLook.x + swellLight, 0.0, 1.0);
     vec3 col = vec3(t);
     if (uToneGrey == 0) {
-      col = gradientMap(t);
-      // Stamens, stem and leaves: their own dark ramp over the main one.
+      // The part's ramp (clean), or the main map with the dark parts' ramp and petal shadows.
       ivec2 ts = textureSize(uToneTex, 0);
       float part = texelFetch(uToneTex, clamp(ivec2(cap(c) * vec2(ts)), ivec2(0), ts - 1), 0).a;
-      if (part > 0.5) col = mix(col, darkMap(t), uDarkTint);
-      // Petals: dark purple where the map goes black.
-      else if (part > -0.5) col = mix(uPetalShadow.rgb, col, smoothstep(0.0, max(uPetalShadow.a, 1e-3), dot(col, vec3(0.2126, 0.7152, 0.0722))));
+      col = toneColour(t, part);
     }
-    fragColor = vec4(col, 1.0);
+    // BLOBS' gaps between faces, as a soft darker seam of the flower's own colour.
+    if (cover >= 1.0) col *= 1.0 - uShapeSeam * seam;
+    col = mix(col, blob.rgb, blob.a);
+    // Straight alpha: the melted shape's edge (1 elsewhere), the blobs over it.
+    float alpha = max(cover, blob.a);
+    fragColor = vec4(col, alpha);
     return;
   }
 #endif
@@ -1133,16 +1494,16 @@ void main() {
       // the shape sampled higher up hangs below lower edges.
       vec2 fuv = (px - uFaceRect.xy) / uFaceRect.zw;
       float v = mix(texture(uFaceSmall, fuv).r, texture(uFaceLarge, fuv).r, h);
-      float sagPx = uDripAmp * uCellPx * h * (0.6 + 0.4 * noise3(vec3(px.x / uFlowerW * uDripFreq, uTime * uDripSpeed, uSeed)));
+      float sagPx = blobSagPx(px, h, uDripAmp);
       if (sagPx > 0.5) {
         vec2 fu2 = (px - vec2(0.0, sagPx) - uFaceRect.xy) / uFaceRect.zw;
         v = max(v, mix(texture(uFaceSmall, fu2).r, texture(uFaceLarge, fu2).r, h));
       }
-      float t = 0.5 - h * (0.5 * uDilateMax + 0.3 * uWobble * noise3(vec3(px / uFlowerW * uWobbleFreq, uTime * 0.35 + uSeed)));
-      t = clamp(t, 0.04, 0.9);
-      float w = max(fwidth(v), 1e-3);
-      float a = smoothstep(t - w, t + w, v);
+      float a = blobMeltCut(px, h, v, uDilateMax, uWobble);
       vec4 col = vec4(vec3(1.0), a);
+#ifdef TONE_OVER
+      col.rgb = blobToneColour(px);
+#endif
       if (uShowHotspot == 1) {
         float ring = abs(distance(px, uHot.xy) - uHotRadius);
         col = mix(col, vec4(0.2, 0.6, 1.0, 1.0), (1.0 - smoothstep(0.0, 1.5, ring)) * max(uHot.z, 0.3));
@@ -1162,6 +1523,9 @@ void main() {
     float aa = max(fwidth(d), 1e-4);
     float a = 1.0 - smoothstep(-aa, aa, d);
     vec4 col = vec4(vec3(1.0), a);
+#ifdef TONE_OVER
+    col.rgb = blobToneColour(px);
+#endif
     if (uShowField == 1) {
       float band = 0.5 + 0.5 * cos(d * 6.2831 * 4.0);
       col = mix(col, vec4(vec3(0.25 + 0.5 * band) * (d < 0.0 ? 1.0 : 0.6), 1.0), 0.7);
@@ -1262,22 +1626,55 @@ void main() {
       hi = mix(hi, uRampHighlight[1], g);
     }
   }
+#ifdef TONE_OVER
+  // Over TONE: the effect works from the tone (not the lighting), each mark in the flower's mapped
+  // colour there; the ground the same colour lower on the ramp (overGround). DITHER: per dot.
+  {
+#ifdef EFFECT_DITHER
+    vec2 dc = (floor((px - uAnchor) / uDitherPx) + 0.5) * uDitherPx + uAnchor;
+    vec2 tc = toCapture(dc);
+    if (isBg(tc)) tc = c;
+    float tt = toneAt(tc, floor((px - uAnchor) / uDitherPx));
+#else
+    vec2 tc = c;
+    float tt = toneAt(tc, cell);
+#endif
+    float tp = tonePart(tc);
+    hi = toneColour(tt, tp);
+    lo = toneColour(tt * uOverGround, tp);
+    v = tt;
+    tone = tt;
+  }
+#endif
+#if defined(EFFECT_DITHER) && defined(TONE_OVER)
+  if (uPaletteOn == 1) {
+    // The palette dither: the cell's mapped colour (blocky, at cellSize), every channel ordered-
+    // dithered to even steps on a fine 4×4 Bayer, so the flower breaks into a few flat colours
+    // (pink and grey petals sprinkled with white and pale yellow, olive and grey leaves).
+    vec3 col = toneColour(toneAt(c, cell), tonePart(c));
+    ivec2 f = ivec2(floor((px - uAnchor) / uPalettePx));
+    float b = (BAYER4[(f.y & 3) * 4 + (f.x & 3)] + 0.5) / 16.0;
+    float L = uPaletteLevels - 1.0;
+    fragColor = vec4(clamp(floor(col * L + b) / L, 0.0, 1.0), 1.0);
+    return;
+  }
+#endif
 #ifdef EFFECT_DITHER
   // The shade through DITHER's own curve (empty below the black point, solid above the white),
   // then one of six tiles. Dots on the anchored grid, so the tiles stay put on screen.
   vec2 dot = floor((px - uAnchor) / uDitherPx);
-  float dv = (uBayer == 1 ? bayerShade(c) + (edge && !stamen ? uEdgeAmount : 0.0) : v) + uThresholdDrift * noise3(vec3(dot * 0.12, uTime * 0.2 + uSeed)); // patches ~6–8 dots across
+  float dv = (uBayer == 1 && !TONE_OVER_ON ? bayerShade(c) + (edge && !stamen ? uEdgeAmount : 0.0) : v) + uThresholdDrift * noise3(vec3(dot * 0.12, uTime * 0.2 + uSeed)); // patches ~6–8 dots across
   float t = clamp((dv - uDitherCurve.x) / max(uDitherCurve.y - uDitherCurve.x, 1e-3), 0.0, 1.0);
   t = clamp((t - 0.5) * uDitherCurve.z + 0.5, 0.0, 1.0);
   float n = float(uPatternSteps);
   int stepN = int(min(n - 1.0, floor(t * n)));
   int mask = uTiles[stepN];
   bool green = part == ${PART.stem} || part == ${PART.leaf};
-  vec3 ground = (green ? uGreenGround : uDitherGround) == 1 ? vec3(0.0) : lo;
+  vec3 ground = (green ? uGreenGround : uDitherGround) == 1 && !TONE_OVER_ON ? vec3(0.0) : lo;
   if (stamen && (uSolidStamens == 1 || uPartPatterns == 1)) {
     // Stamens: solid steps, as PIXELS draws them; the tips lifted toward white (mono) to pop.
     float st = part == ${PART.tip} && uColourMode == 0 ? mix(tone, 1.0, uTipPop) : tone;
-    fragColor = vec4(mix(lo, hi, st), 1.0);
+    fragColor = vec4(TONE_OVER_ON ? hi : mix(lo, hi, st), 1.0);
     return;
   }
   if (uPartPatterns == 1) {
@@ -1292,7 +1689,7 @@ void main() {
   // Snapped to patternSteps levels first (0, ¼, ½, ¾, 1 at 5), so areas read as solid, checker or
   // clear patterns rather than every density in between.
   float tq = floor(t * (n - 1.0) + 0.5) / (n - 1.0);
-  bool stemTexture = uBayer == 1 && uPartPatterns == 0 && green;
+  bool stemTexture = uBayer == 1 && uPartPatterns == 0 && green && !TONE_OVER_ON;
   if (uBayer == 1 && uPartPatterns == 0) {
     on = tq > (BAYER4[q.y * 4 + q.x] + 0.5) / 16.0;
     bool midTone = tq > 0.01 && tq < 0.99;
@@ -1354,16 +1751,51 @@ void main() {
 #elif defined(EFFECT_DOTS)
   // One glyph per cell: the tone through DITHER's curve (the same contrast), quantized to the
   // ladder's six levels; white on black in mono, the part's ramp in parts.
-  float dv = uBayer == 1 ? bayerShade(c) + (edge && !stamen ? uEdgeAmount : 0.0) : v;
+  float dv = uBayer == 1 && !TONE_OVER_ON ? bayerShade(c) + (edge && !stamen ? uEdgeAmount : 0.0) : v;
   dv += uDotsJitter * noise3(vec3(cell * 0.45, uTime * 0.05 + uSeed + 19.0));
   float t = clamp((dv - uDotsCurve.x) / max(uDotsCurve.y - uDotsCurve.x, 1e-3), 0.0, 1.0);
   t = clamp((t - 0.5) * uDotsCurve.z + 0.5, 0.0, 1.0);
   bool green = part == ${PART.stem} || part == ${PART.leaf};
-  vec3 ground = (green ? uGreenGround : uDitherGround) == 1 ? vec3(0.0) : lo;
+  vec3 ground = (green ? uGreenGround : uDitherGround) == 1 && !TONE_OVER_ON ? vec3(0.0) : lo;
   if (stamen && uDotsSolidStamens == 1) {
-    fragColor = vec4(mix(lo, hi, tone), 1.0);
+    fragColor = vec4(TONE_OVER_ON ? hi : mix(lo, hi, tone), 1.0);
     return;
   }
+#ifdef TONE_OVER
+  {
+    // Over TONE: no ground at all, so the glyphs carry the whole shading. Every part gets the full
+    // ladder (at least a small ring on the flower, so the silhouette holds); between two levels the
+    // glyph grows with the tone, so it shades in finer steps than six; and each glyph is painted
+    // pixel by pixel from the tone under it (crisp part from the cell), not one flat colour, with
+    // its darkest marks kept at overGround up the ramp so the sparse rings still read on black.
+    float sc = green ? uPartGlyphScale : 1.0;
+    float lift = green ? uPartToneLift : 0.0; // stem and leaves: fuller glyphs, lighter colour
+    float tq = clamp(t + lift, 0.0, 1.0) * float(${DOT_GLYPH_LEVELS});
+    int base = clamp(int(floor(tq)), 1, ${DOT_GLYPH_LEVELS} - 1);
+    float within = base == ${DOT_GLYPH_LEVELS} - 1 ? 1.0 : clamp(tq - float(base), 0.0, 1.0);
+    sc *= mix(0.84, 1.1, within);
+    int level = popLevel(cell, base, ${DOT_GLYPH_LEVELS} - 1);
+    vec2 gp = ((px - uAnchor) / uCellPx - (cell + 0.5)) / sc;
+    float minPx = 1.0 / (uCellPx * sc);
+    float cov = dotGlyph(gp, level, 0.5 * max(DG_STROKE, minPx), minPx, 0.5 * fwidth(gp.x));
+    if (cov <= 0.0) discard;
+    vec2 pc = toCapture(px);
+    float tPix = isBg(pc) ? tone : toneAt(pc, cell);
+    float tCol = clamp(max(mix(tone, tPix, 0.75), uOverGround) + lift, 0.0, 1.0);
+    vec3 col = toneColour(tCol, tonePart(c));
+    if (green && uToneGrey == 0 && uCleanOn == 0) {
+      // Stem and leaves: their own ramp only (none of the petals'), then toward its green at the
+      // same lightness, so the small glyphs read green rather than grey on black.
+      col = darkMap(tCol);
+      vec3 g = darkMap(0.2);
+      const vec3 L = vec3(0.2126, 0.7152, 0.0722);
+      vec3 gl = g * (max(dot(col, L), 0.04) / max(dot(g, L), 1e-3));
+      col = mix(col, clamp(gl, 0.0, 1.0), uDotsGreen);
+    }
+    fragColor = vec4(col, cov);
+    return;
+  }
+#endif
   // Stem and leaves: the first few glyphs only, smaller.
   int n = green ? clamp(uPartGlyphLevels, 2, ${DOT_GLYPH_LEVELS}) : ${DOT_GLYPH_LEVELS};
   if (green) t = clamp(t + uPartToneLift, 0.0, 1.0);
@@ -1378,12 +1810,12 @@ void main() {
   float aa = 0.5 * fwidth(gp.x);
   float cov = dotGlyph(gp, level, hw, minPx, aa);
   // Parts: just the glyphs, nothing behind them. Mono: white on the black ground.
-  if (uColourMode == 1) {
+  if (uColourMode == 1 && !TONE_OVER_ON) {
     if (cov <= 0.0) discard;
     fragColor = vec4(hi, cov);
   } else fragColor = vec4(mix(ground, hi, cov), 1.0);
 #else
-  fragColor = vec4(mix(lo, hi, tone), 1.0);
+  fragColor = vec4(TONE_OVER_ON ? hi : mix(lo, hi, tone), 1.0);
 #endif
 #endif
 }
@@ -1845,7 +2277,19 @@ uniform vec4 uHeatPrevRect;   // last frame's rect (CSS px)
 uniform vec4 uHeatSpot;       // cursor (CSS px), radius (CSS px), amount to add this frame
 uniform float uHeatFade;      // this frame's fade multiplier
 uniform float uHeatSpread;    // this frame's share taken from the neighbours
+uniform vec4 uSwirl;          // ambient swirl: amount (0 off), scale, speed, twist
 vec2 toCapture(vec2 px) { return (px - uCapRect.xy) / uCapRect.zw; }
+// The ambient heat (g): soft warm bands swirling slowly round the flower's middle, turning faster
+// near it; analytic in time, so it never builds up. Only warms (the swell stays the cursor's).
+float swirlHeat(vec2 px) {
+  vec2 p = (px - (uCapRect.xy + 0.5 * uCapRect.zw)) / max(uCapRect.z, uCapRect.w);
+  float r = length(p);
+  float a = uTime * uSwirl.z + uSwirl.w * (0.6 - r);
+  vec2 q = mat2(cos(a), -sin(a), sin(a), cos(a)) * p * uSwirl.y;
+  q += 0.45 * vec2(noise3(vec3(q, uTime * 0.11 + uSeed)), noise3(vec3(q + 5.2, uTime * 0.11 + uSeed)));
+  float n = 0.5 + 0.5 * noise3(vec3(q * 1.3, uTime * 0.07 + uSeed + 3.0));
+  return uSwirl.x * smoothstep(0.35, 0.8, n);
+}
 void main() {
   vec2 uv = gl_FragCoord.xy / ${HEAT_RES}.0;
   vec2 px = uCapRect.xy + vec2(uv.x, 1.0 - uv.y) * uCapRect.zw;
@@ -1862,8 +2306,9 @@ void main() {
   float d = distance(px, uHeatSpot.xy);
   float r = max(uHeatSpot.z, 1.0) * 0.5;
   h += uHeatSpot.w * exp(-0.5 * d * d / (r * r));
-  if (isBg(toCapture(px))) h = 0.0;
-  fragColor = vec4(clamp(h, 0.0, 1.0), 0.0, 0.0, 1.0);
+  float sw = uSwirl.x > 0.0 ? swirlHeat(px) : 0.0;
+  if (isBg(toCapture(px))) { h = 0.0; sw = 0.0; }
+  fragColor = vec4(clamp(h, 0.0, 1.0), clamp(sw, 0.0, 1.0), 0.0, 1.0);
 }
 `;
 /**
@@ -1893,6 +2338,38 @@ void main() {
     H = (1.0 - smoothstep(-1.0, 0.35, d)) * clamp(heat / max(2.0 * uBlobThreshold, 1e-3), 0.0, 1.0);
   }
   fragColor = vec4(H, 0.0, 0.0, 1.0);
+}
+`;
+
+/**
+ * TONE's blob cells, one texel a cell: each cell's progress (g, 0–1) steps toward on while the heat
+ * at its centre is above the threshold (inside the flower), and back otherwise, at uGrowRate a
+ * frame; its size (b) is that progress in uGrowSteps steps; r: at full size (BLOBS' on).
+ */
+const BLOB_STATE_FRAG = /* glsl */ `
+${PANEL_COMMON}
+uniform vec4 uCapRect;
+uniform vec2 uAnchor;
+uniform float uCellPx;
+uniform vec2 uBlobOrigin;
+uniform sampler2D uHeatTex;
+uniform float uBlobThreshold;
+uniform sampler2D uCellPrev;
+uniform vec2 uCellPrevOrigin;
+uniform float uGrowRate;
+uniform float uGrowSteps;
+vec2 toCapture(vec2 px) { return (px - uCapRect.xy) / uCapRect.zw; }
+void main() {
+  vec2 cell = uBlobOrigin + floor(gl_FragCoord.xy);
+  vec2 c = toCapture(uAnchor + (cell + 0.5) * uCellPx);
+  bool hot = !isBg(c) && texture(uHeatTex, cap(c)).r > uBlobThreshold;
+  vec2 pt = cell - uCellPrevOrigin;
+  vec2 ps = vec2(textureSize(uCellPrev, 0));
+  float prog = 0.0;
+  if (all(greaterThanEqual(pt, vec2(0.0))) && all(lessThan(pt, ps))) prog = texelFetch(uCellPrev, ivec2(pt), 0).g;
+  prog = clamp(prog + (hot ? uGrowRate : -uGrowRate), 0.0, 1.0);
+  float size = prog <= 0.0 ? 0.0 : ceil(prog * uGrowSteps - 1e-3) / uGrowSteps;
+  fragColor = vec4(size >= 0.999 ? 1.0 : 0.0, prog, size, 1.0);
 }
 `;
 
@@ -1989,6 +2466,14 @@ export class HeadPixels {
   );
   private readonly swellCells = new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false });
   private readonly heatMaterial: THREE.RawShaderMaterial;
+  /** TONE's blob cells: ping-pong state (progress, stepped size), one texel a cell, and last frame's cell origin. */
+  private readonly blobStateTargets = [0, 1].map(
+    () => new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false }),
+  );
+  private readonly blobStateMaterial: THREE.RawShaderMaterial;
+  private blobStateIndex = 0;
+  private blobStateOrigin: THREE.Vector2 | null = null;
+  private blobStateCell = 0;
   private readonly swellMaterial: THREE.RawShaderMaterial;
   private heatIndex = 0;
   private heatRect: THREE.Vector4 | null = null;
@@ -2014,6 +2499,10 @@ export class HeadPixels {
   private readonly members: { mesh: THREE.Mesh; part: number }[] = [];
   private readonly saved: (THREE.Material | THREE.Material[])[] = [];
   private readonly anchor = new THREE.Vector3();
+  /** The stem's meshes, and the top of the stem now (the head's base; it rises as the stem grows). */
+  private readonly stemMeshes: THREE.Object3D[] = [];
+  private readonly stemTop = new THREE.Vector3();
+  private readonly stemBox = new THREE.Box3();
   private readonly box = new THREE.Box3();
   private readonly v = new THREE.Vector3();
   private readonly light = new THREE.Vector3();
@@ -2038,15 +2527,18 @@ export class HeadPixels {
     this.onMotion();
     this.motionQuery?.addEventListener("change", this.onMotion);
 
-    // The grid's anchor: the top of the stem, which the bloom rig scales the head about, so it stays
-    // put as the flower opens.
+    // The grid's anchor: the base of the stem, which stays put as the flower opens and the stem
+    // grows (components/lily/flowerConfig.ts), so the cells don't swim.
     const stem = new THREE.Box3();
     root.updateMatrixWorld(true);
     root.traverse((o) => {
       const mesh = o as THREE.Mesh;
-      if (mesh.isMesh && isStemPart(mesh) && !isHeadPart(mesh)) stem.expandByObject(mesh);
+      if (mesh.isMesh && isStemPart(mesh) && !isHeadPart(mesh)) {
+        stem.expandByObject(mesh);
+        this.stemMeshes.push(mesh);
+      }
     });
-    if (!stem.isEmpty()) this.anchor.set((stem.min.x + stem.max.x) / 2, stem.max.y, (stem.min.z + stem.max.z) / 2);
+    if (!stem.isEmpty()) this.anchor.set((stem.min.x + stem.max.x) / 2, stem.min.y, (stem.min.z + stem.max.z) / 2);
 
     this.perm.minFilter = this.perm.magFilter = THREE.NearestFilter;
     this.perm.needsUpdate = true;
@@ -2066,6 +2558,9 @@ export class HeadPixels {
       uGreenGround: { value: 1 },
       uPatternSteps: { value: 4 },
       uSolidStamens: { value: 0 },
+      uPaletteOn: { value: 0 },
+      uPaletteLevels: { value: 3 },
+      uPalettePx: { value: 1 },
       uBayer: { value: 0 },
       uDitherAlbedoFloor: { value: 0 },
       uDepthDarkenD: { value: 0 },
@@ -2131,6 +2626,18 @@ export class HeadPixels {
       uSwellSize: { value: new THREE.Vector2(1, 1) },
       uSwellRound: { value: 0 },
       uBlobMaskSource: { value: 0 },
+      uBlobScaled: { value: 0 },
+      uShapeSwell: { value: 0 },
+      uShapeMelt: { value: new THREE.Vector4() },
+      uShapeSag: { value: 0 },
+      uShapeSeam: { value: 0 },
+      uSwirl: { value: new THREE.Vector4() },
+      uCellPrev: { value: null as THREE.Texture | null },
+      uCellPrevOrigin: { value: new THREE.Vector2() },
+      uGrowRate: { value: 1 },
+      uGrowSteps: { value: 3 },
+      uBlobsOn: { value: 0 },
+      uBlobLook: { value: new THREE.Vector2() },
       uBlobThreshold: { value: 0.2 },
       uHighlight: { value: new THREE.Vector2(0, 0.5) },
       uShadowMap: { value: null as THREE.Texture | null },
@@ -2141,6 +2648,15 @@ export class HeadPixels {
       uAoLargePx: { value: 0 },
       uPetalShadow: { value: new THREE.Vector4(0, 0, 0, 0) },
       uDarkTint: { value: 0 },
+      uStamenStopCount: { value: 2 },
+      uStamenStopPos: { value: new Array<number>(TONE_MAX_STOPS).fill(1) },
+      uStamenStopCol: { value: Array.from({ length: TONE_MAX_STOPS }, () => new THREE.Vector3()) },
+      uStamenTint: { value: 0 },
+      uCleanOn: { value: 0 },
+      uOverGround: { value: 0.45 },
+      uCleanCount: { value: [2, 2, 2, 2] },
+      uCleanPos: { value: new Array<number>(TONE_MAX_STOPS * 4).fill(1) },
+      uCleanCol: { value: Array.from({ length: TONE_MAX_STOPS * 4 }, () => new THREE.Vector3()) },
       uDarkStopCount: { value: 2 },
       uDarkStopPos: { value: new Array<number>(TONE_MAX_STOPS).fill(1) },
       uDarkStopCol: { value: Array.from({ length: TONE_MAX_STOPS }, () => new THREE.Vector3()) },
@@ -2181,6 +2697,7 @@ export class HeadPixels {
       uTickHz: { value: 12 },
       uDotsCurve: { value: new THREE.Vector3(0.15, 1.05, 1) },
       uDotsJitter: { value: 0 },
+      uDotsGreen: { value: 0.7 },
       uColor: { value: this.target.textures[0] },
       uNormal: { value: this.target.textures[1] },
       uDepth: { value: this.target.depthTexture },
@@ -2256,6 +2773,7 @@ export class HeadPixels {
     this.toneBlurMaterial = pass(TONE_BLUR_FRAG);
     this.tonePassMaterial = pass(TONE_PASS_FRAG);
     this.heatMaterial = pass(HEAT_FRAG);
+    this.blobStateMaterial = pass(BLOB_STATE_FRAG);
     this.swellMaterial = pass(SWELL_FRAG);
     this.effectMaterial = material;
     this.quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
@@ -2271,7 +2789,10 @@ export class HeadPixels {
         glslVersion: THREE.GLSL3,
         vertexShader: PANEL_VERT,
         fragmentShader: EFFECT_FRAG,
-        defines: kind === "pixels" ? {} : { [`EFFECT_${isBlobKind(kind) ? "BLOBS" : kind.toUpperCase()}`]: "" },
+        defines: {
+          ...(baseKind(kind) === "pixels" ? {} : { [`EFFECT_${isBlobKind(kind) ? "BLOBS" : baseKind(kind).toUpperCase()}`]: "" }),
+          ...(isToneOver(kind) ? { TONE_OVER: "" } : {}),
+        },
         transparent: true,
         depthTest: false,
         depthWrite: false,
@@ -2486,7 +3007,7 @@ export class HeadPixels {
     const ay = ((1 - this.v.y) / 2) * size.height;
     this.effectMaterial = this.effectFor(p.effect);
     this.quad.material = this.effectMaterial;
-    const dither = p.effect === "dither";
+    const dither = baseKind(p.effect) === "dither";
     const look = p.dither.look[p.colourMode];
     const ditherPx = THREE.MathUtils.clamp(look.ditherScale, 1, 12);
     // The tone's grid: the cells, or with DITHER's `fine`, the dither dots.
@@ -2495,6 +3016,9 @@ export class HeadPixels {
     u.uTime.value = (performance.now() - this.clock) / 1000;
     const d = p.dither;
     u.uDitherPx.value = ditherPx;
+    u.uPaletteOn.value = p.effect === "dither-tone" && (d.toneStyle ?? "palette") === "palette" ? 1 : 0;
+    u.uPaletteLevels.value = THREE.MathUtils.clamp(Math.round(d.paletteLevels ?? 3), 2, 8);
+    u.uPalettePx.value = Math.max(0.5, d.palettePx ?? 1);
     u.uThresholdDrift.value = look.thresholdDrift;
     u.uDitherCurve.value.set(look.ditherBlackPoint, look.ditherWhitePoint, look.ditherContrast);
     const steps = THREE.MathUtils.clamp(Math.round(look.patternSteps), 3, 6);
@@ -2527,6 +3051,7 @@ export class HeadPixels {
     const dt = dots.tone[p.colourMode];
     u.uDotsCurve.value.set(dt.blackPoint, dt.whitePoint, dt.contrast);
     u.uDotsJitter.value = dt.jitter;
+    u.uDotsGreen.value = dots.greenColour ?? 0.7;
     // One quad over the bounds, grown by a cell so edge cells aren't cut off (BLOBS: by its margin,
     // for the swelling and the drips).
     const grow = isBlobKind(p.effect) ? BLOB_MARGIN * cell : cell;
@@ -2573,9 +3098,11 @@ export class HeadPixels {
     } else this.range = null;
 
     if (isBlobKind(p.effect)) this.updateBlobs(renderer, rect, ax, ay, cell, grow);
+    if (isToneOver(p.effect)) this.updateTone(renderer, scene, camera, rect, size);
+    u.uOverGround.value = p.tone.overGround ?? 0.45;
     if (p.effect === "tone") {
-      this.updateTone(renderer, scene, camera, rect, size, ax, ay);
-      this.updateHeat(renderer, rect, ax, ay, Math.max(1, p.cellSize));
+      this.updateTone(renderer, scene, camera, rect, size);
+      this.updateHeat(renderer, rect, ax, ay, Math.max(2, p.heat?.blobCell ?? p.cellSize));
     }
 
     // 4. The effect.
@@ -2593,6 +3120,9 @@ export class HeadPixels {
   private updateBlobs(renderer: THREE.WebGLRenderer, rect: { x: number; y: number; w: number; h: number }, ax: number, ay: number, cell: number, grow: number) {
     const q = this.params.effect === "blob-pixel" ? this.params.blobPixel : this.params.blobs;
     const u = this.uniforms;
+    // Its own cell mask (TONE's blobs bind theirs), at full size only.
+    u.uBlobCells.value = this.blobTarget.texture;
+    u.uBlobScaled.value = 0;
     const c0 = Math.floor((rect.x - ax) / cell) - BLOB_MARGIN;
     const r0 = Math.floor((rect.y - ay) / cell) - BLOB_MARGIN;
     const gw = Math.min(MAX_BLOB_CELLS, Math.ceil((rect.x + rect.w - ax) / cell) + BLOB_MARGIN - c0);
@@ -2732,8 +3262,6 @@ export class HeadPixels {
     camera: THREE.PerspectiveCamera,
     rect: { x: number; y: number; w: number; h: number },
     size: { width: number; height: number },
-    ax: number,
-    ay: number,
   ) {
     const t = this.params.tone;
     const u = this.uniforms;
@@ -2769,7 +3297,15 @@ export class HeadPixels {
     u.uToneLevels.value.set(t.toneMin, t.toneMax, Math.max(0.05, t.toneGamma));
     u.uToneDpr.value = dpr;
     u.uCapProjInv.value.copy(this.capCam.projectionMatrixInverse);
-    // The head's centre: the top of the stem (the bloom rig's pivot); its reach: the head's farthest corner on screen.
+    // The head's centre: the top of the stem (the bloom rig's pivot; it rises as the stem grows); its
+    // reach: the head's farthest corner on screen. (The grid's anchor is the stem's base.)
+    this.stemBox.makeEmpty();
+    for (const m of this.stemMeshes) this.stemBox.expandByObject(m);
+    if (this.stemBox.isEmpty()) this.stemTop.copy(this.anchor);
+    else this.stemTop.set((this.stemBox.min.x + this.stemBox.max.x) / 2, this.stemBox.max.y, (this.stemBox.min.z + this.stemBox.max.z) / 2);
+    this.v.copy(this.stemTop).project(camera);
+    const hx = ((this.v.x + 1) / 2) * size.width;
+    const hy = ((1 - this.v.y) / 2) * size.height;
     this.headBox.makeEmpty();
     for (const { mesh, part } of this.members) if (part <= PART.tip) this.headBox.expandByObject(mesh);
     let reach = 0;
@@ -2777,13 +3313,13 @@ export class HeadPixels {
       const { min, max } = this.headBox;
       for (let i = 0; i < 8; i++) {
         this.v.set(i & 1 ? max.x : min.x, i & 2 ? max.y : min.y, i & 4 ? max.z : min.z).project(camera);
-        reach = Math.max(reach, Math.hypot(((this.v.x + 1) / 2) * size.width - ax, ((1 - this.v.y) / 2) * size.height - ay));
+        reach = Math.max(reach, Math.hypot(((this.v.x + 1) / 2) * size.width - hx, ((1 - this.v.y) / 2) * size.height - hy));
       }
     }
-    u.uHeadC.value.set(ax, ay);
+    u.uHeadC.value.set(hx, hy);
     u.uHeadR.value = reach * 0.75 || rect.w / 2;
     // Throat: the head's base (the top of the stem) in view space, and the head's radius.
-    u.uAnchorView.value.copy(this.anchor).applyMatrix4(camera.matrixWorldInverse);
+    u.uAnchorView.value.copy(this.stemTop).applyMatrix4(camera.matrixWorldInverse);
     const headR = this.headBox.isEmpty() ? 1 : this.headBox.getBoundingSphere(new THREE.Sphere()).radius;
     u.uThroat.value.set(t.throatDarken ?? 0, t.throatRadius ?? 0.5, headR);
 
@@ -2841,6 +3377,24 @@ export class HeadPixels {
     ramp(t.stops, u.uStopCount, u.uStopPos, u.uStopCol);
     ramp(t.darkStops ?? TONE_DARK_STOPS, u.uDarkStopCount, u.uDarkStopPos, u.uDarkStopCol);
     u.uDarkTint.value = t.darkTint;
+    ramp(t.stamenStops ?? TONE_STAMEN_STOPS, u.uStamenStopCount, u.uStamenStopPos, u.uStamenStopCol);
+    u.uStamenTint.value = t.stamenTint ?? 0.95;
+    // The clean preset: its four ramps, packed one after another.
+    u.uCleanOn.value = t.preset === "clean" ? 1 : 0;
+    if (t.preset === "clean") {
+      const c = t.clean ?? TONE_CLEAN;
+      const counts: number[] = [];
+      [c.petal, c.stalk, c.foliage, c.tip].forEach((list, k) => {
+        const stops = [...list].sort((a, b) => a.pos - b.pos).slice(0, TONE_MAX_STOPS);
+        if (stops.length === 0) stops.push({ pos: 0, color: "#000000" }, { pos: 1, color: "#ffffff" });
+        counts.push(stops.length);
+        stops.forEach((st, i) => {
+          u.uCleanPos.value[k * TONE_MAX_STOPS + i] = st.pos;
+          u.uCleanCol.value[k * TONE_MAX_STOPS + i].set(...hexToRgb(st.color));
+        });
+      });
+      u.uCleanCount.value = counts;
+    }
     u.uPetalShadow.value.set(...hexToRgb(t.petalShadow ?? "#000000"), t.petalShadowReach ?? 0);
 
     const rectWas = u.uRect.value.clone();
@@ -2888,7 +3442,9 @@ export class HeadPixels {
     u.uHeatDebug.value = q?.heatView ? 1 : 0;
     if (!q?.heatOn || this.reducedMotion) {
       u.uHeatOn.value = 0;
+      u.uBlobsOn.value = 0;
       this.heatRect = null;
+      this.blobStateOrigin = null;
       this.hotAmount = 0;
       this.pointerFresh = true;
       return;
@@ -2924,6 +3480,7 @@ export class HeadPixels {
     u.uHeatPrev.value = prev.texture;
     u.uHeatPrevRect.value.copy(this.heatRect);
     u.uHeatFade.value = fade;
+    u.uSwirl.value.set(q.heatSwirl ? q.swirlAmount : 0, q.swirlScale, q.swirlSpeed, q.swirlTwist);
     u.uHeatSpread.value = THREE.MathUtils.clamp(q.heatSpread * dt * 30, 0, 1);
     u.uHeatSpot.value.set(this.pointerSmooth.x, this.pointerSmooth.y, q.heatRadius, ptr.active ? q.heatAmount * dt : 0);
     draw(this.heatMaterial, next, HEAT_RES, HEAT_RES);
@@ -2931,6 +3488,9 @@ export class HeadPixels {
     this.heatIndex = 1 - this.heatIndex;
     u.uHeatTex.value = next.texture;
 
+    // The blobs' grid (shared by the swell's cells).
+    u.uCellPx.value = cell;
+    u.uBlobScaled.value = 0;
     // 2. The swell's cells: BLOBS' mask, from the heat.
     const c0 = Math.floor((rect.x - ax) / cell) - BLOB_MARGIN;
     const r0 = Math.floor((rect.y - ay) / cell) - BLOB_MARGIN;
@@ -2946,7 +3506,7 @@ export class HeadPixels {
 
     // 3. The swell's height: BLOBS' melt over those cells, its hotspot the smoothed cursor.
     u.uBlobCells.value = this.swellCells.texture;
-    u.uCorner.value = 0.14;
+    u.uCorner.value = q.blobCorner ?? 0.14;
     u.uKRest.value = q.blobMerge;
     u.uKMelt.value = q.swellMerge;
     u.uDilateMax.value = q.swellDilate;
@@ -2975,7 +3535,45 @@ export class HeadPixels {
     draw(this.faceBlurMaterial, sA, sw, sh);
     u.uBlobCells.value = this.blobTarget.texture;
     u.uSwellTex.value = sA.texture;
+    // The shapes' melt: BLOBS' own face mask and blurs (its settings; the melt blur this layer's).
+    u.uShapeSwell.value = q.shapeSwell ? 1 : 0;
+    if (q.shapeSwell) {
+      u.uShapeMelt.value.set(q.shapeMelt, q.shapeMeltRadius, q.shapeDilate, q.shapeWobble);
+      u.uShapeSag.value = q.shapeSag;
+      u.uShapeSeam.value = q.shapeSeam;
+      const b = this.params.blobs;
+      u.uMaskThreshold.value = b.maskThreshold;
+      this.renderFaces(renderer, rect, Math.ceil(2 * cell), { ...b, faceMeltBlur: q.shapeMeltBlur });
+    }
     u.uHeatLook.value.set(q.heatBrighten, q.heatSwell, q.heatSwellLight);
+
+    // 4. The blobs' cells: each steps toward on while hot, back while not (time-based), in steps;
+    // last frame's state re-placed if the grid moved, dropped if the cell size changed.
+    u.uBlobsOn.value = q.blobsOn ? 1 : 0;
+    if (q.blobsOn) {
+      const [prevS, nextS] = this.blobStateIndex === 0 ? this.blobStateTargets : [this.blobStateTargets[1], this.blobStateTargets[0]];
+      if (!this.blobStateOrigin || this.blobStateCell !== cell) {
+        prevS.setSize(1, 1);
+        renderer.setRenderTarget(prevS);
+        renderer.clear(true, false, false);
+        this.blobStateOrigin = new THREE.Vector2(c0, r0);
+        this.blobStateCell = cell;
+      }
+      if (nextS.width !== gw || nextS.height !== gh) nextS.setSize(gw, gh);
+      u.uCellPrev.value = prevS.texture;
+      u.uCellPrevOrigin.value.copy(this.blobStateOrigin);
+      u.uGrowRate.value = dt / Math.max(0.001, q.blobGrowTime / 1000);
+      u.uGrowSteps.value = Math.max(1, Math.round(q.blobGrowSteps));
+      u.uBlobOrigin.value.set(c0, r0);
+      u.uBlobSize.value.set(gw, gh);
+      draw(this.blobStateMaterial, nextS, gw, gh);
+      this.blobStateOrigin.set(c0, r0);
+      this.blobStateIndex = 1 - this.blobStateIndex;
+      // The effect pass draws them: BLOBS' field over these cells, sizes stepped.
+      u.uBlobCells.value = nextS.texture;
+      u.uBlobScaled.value = 1;
+      u.uBlobLook.value.set(q.blobHotShift, q.blobEdge);
+    } else this.blobStateOrigin = null;
 
     renderer.setRenderTarget(null);
     this.quad.material = this.effectMaterial;
@@ -3004,6 +3602,9 @@ export class HeadPixels {
     this.toneDepthMaterial.dispose();
     for (const t of [...this.heatTargets, ...this.swellTargets, this.swellCells]) t.dispose();
     this.heatMaterial.dispose();
+    for (const t of this.blobStateTargets) t.dispose();
+    this.blobStateMaterial.dispose();
+    this.blobStateOrigin = null;
     this.swellMaterial.dispose();
     this.heatRect = null;
     this.shadowTarget.depthTexture?.dispose();
